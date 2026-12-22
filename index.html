@@ -6,7 +6,18 @@
   <title>Kopfraum – Quizzes &amp; IQ-Test</title>
   <meta name="description" content="Kopfraum: kurze Quizzes für zwischendurch und ein studienbasierter IQ-Test mit echten Normdaten, 95%-Intervall und offenen Quellen. Als Web-App offline nutzbar.">
   <meta name="theme-color" content="#15231B">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    (function () {
+      try {
+        var stored = localStorage.getItem('kopfraum.theme.v1');
+        var theme = stored === '"dark"' || stored === '"light"'
+          ? stored.slice(1, -1)
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.dataset.theme = theme;
+      } catch (error) { /* storage can be unavailable */ }
+    })();
+  </script>
   <meta name="application-name" content="Kopfraum">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">

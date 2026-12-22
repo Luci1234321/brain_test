@@ -1,6 +1,6 @@
 # Kopfraum – Quizzes & IQ-Test
 
-Kopfraum ist eine installierbare Web-App (PWA) auf Deutsch. Sie verbindet sechs kurze Gelegenheits-Quizzes mit einem studienbasierten IQ-Test, der auf einer offenen, empirisch normierten Testbatterie beruht.
+Kopfraum ist eine installierbare Web-App (PWA) auf Deutsch. Sie verbindet zehn kurze Gelegenheits-Quizzes mit großem Fragenpool und Fehlertraining mit einem studienbasierten IQ-Test, der auf einer offenen, empirisch normierten Testbatterie beruht.
 
 ## Starten
 
@@ -23,8 +23,12 @@ führt die Tests für Auswertung, Normumrechnung und Inhaltsprüfung aus (Node-e
 - **IQ-Test:** 19 Aufgaben in drei Bereichen (Sprache, räumliches Denken, Gedächtnis), 10–15 Minuten. Mehrfachauswahl mit +1 / −1, Auswertung an 3.194 Datensätzen, Perzentilrang, IQ-Schätzung (M = 100, SD = 15), 95%-Intervall und Bereichsprofil.
 - **Antwort-Review:** Alle 19 Aufgaben mit der eigenen Auswahl, den richtigen Antworten und den Bildern.
 - **Fortsetzen & Speichern:** Ein laufender Test wird lokal gespeichert und kann nach einer Unterbrechung fortgesetzt werden. Verlauf, Bestwerte und Serie bleiben im Browser.
-- **Sechs Quizze:** Allgemeinwissen, Wortschatz & Sprache, Zahlen & Logik, Natur & Technik, Welt & Geografie, Kopfrechnen auf Zeit (15 Sekunden pro Frage). Sofortiges Feedback mit Erklärung.
-- **Tagesmix:** Fünf Fragen aus fünf Themen, deterministisch pro Kalendertag.
+- **Zehn Quizze mit großem Fragenpool:** Allgemeinwissen, Wortschatz & Sprache, Zahlen & Logik, Natur & Technik, Welt & Geografie, Kopfrechnen auf Zeit (15 Sekunden pro Frage), Geschichte, Kunst & Musik, Film & Serien, Logik & Muster. 176 Fragen insgesamt; jede Runde zieht zufällig 8 Fragen (Kopfsprint 10) und mischt die Antworten (auch im Tagesmix). Sofortiges Feedback mit Erklärung.
+- **Fehlertraining:** Jede Antwort wird pro Frage gespeichert. „Falsche Fragen wiederholen“ übt bis zu 10 Fragen, deren letzte Antwort falsch war; eine richtige Antwort im Training hakt sie ab.
+- **Fortschritt & Statistik:** Trefferquote pro Thema, Verlauf der letzten Quizrunden als Balkendiagramm, Aktivitätskalender über 12 Wochen und längste Serie.
+- **Dunkles Design:** folgt dem Systemdesign oder lässt sich über den Umschalter im Kopfbereich wechseln; die Wahl bleibt lokal gespeichert.
+- **Version & Update-Hinweis:** Version im Fußbereich und auf der Methodik-Seite; bei einer neuen Version erscheint ein Hinweis mit „Jetzt neu laden“.
+- **Tagesmix:** Fünf Fragen aus fünf Themen, deterministisch pro Kalendertag, mit gemischten Antwortoptionen.
 - **PWA:** Manifest, Service Worker und Icons. Nach dem ersten Laden offline nutzbar; auf Android über Chrome als App installierbar.
 - **Datenschutz:** Kein Backend, kein Konto, kein Tracking. Alle Daten liegen in `localStorage` und lassen sich unter „Fortschritt“ löschen.
 
@@ -47,7 +51,7 @@ Der IQ-Test ist eine deutsche Anpassung des **Full Scale IQ Test (FSIQ 0.1)** de
 - Unbeaufsichtigte Bearbeitung; Hilfsmittel, Ablenkung und Pausen sind nicht kontrollierbar.
 - 19 Aufgaben unterscheiden am oberen und unteren Ende nur grob.
 - Übungseffekt: Wiederholungen können den Wert erhöhen. Der erste Durchgang zählt am meisten.
-- Die sechs kurzen Quizze sind eigene Inhalte und reine Unterhaltung, kein psychometrisches Verfahren.
+- Die kurzen Quizze sind eigene Inhalte und reine Unterhaltung, kein psychometrisches Verfahren.
 
 ## Projektstruktur
 
@@ -56,7 +60,11 @@ index.html              App-Hülle, Meta-Tags, Boot-Bildschirm
 styles.css              Designsystem und responsive Ansichten
 app.js                  Routing, Ansichten, Testablauf, Speicherung, PWA-Logik
 scoring.js              Reine Rechenfunktionen (IQ, Quiz, Tagesmix, Validierung)
-data.js                 Sechs Quizze mit Fragen, Antworten und Erklärungen
+data.js                 Kombiniert die Fragenpools, vergibt Fragen-IDs und Lookup-Tabellen
+quiz-core.js            Fragenpool der sechs ursprünglichen Themen (114 Fragen)
+quiz-extra.js           Fragenpool der vier neuen Themen (62 Fragen)
+version.js              App-Version und Stand
+version.json            Version für die Update-Prüfung im Browser
 iq-data.js              IQ-Batterie: Aufgaben, Bereiche, Quellen, Metadaten
 norms.js                Generierte Normtabellen (Perzentile, Kennwerte)
 assets/iq/norms.json    Normtabellen als JSON (Transparenz)
@@ -77,7 +85,15 @@ LICENSE.md              Lizenz- und Quellenhinweise
 - **Desktop (Chrome/Edge):** Installationssymbol in der Adressleiste oder Menü → „App installieren“.
 - **iPhone (Safari):** Teilen → „Zum Home-Bildschirm“ → „Hinzufügen“.
 
-Für die Installation im Internet muss die App über HTTPS ausgeliefert werden. Lokal funktioniert sie auf `http://127.0.0.1` (Service Worker sind auf Loopback-Adressen erlaubt). Ein Deployment ist nicht eingerichtet; jeder statische Host (z. B. GitHub Pages, Netlify, Cloudflare Pages) kann die Dateien ausliefern. Für eine öffentliche Share-Funktion mit funktionierenden Links muss die App dort veröffentlicht werden.
+Für die Installation im Internet muss die App über HTTPS ausgeliefert werden. Lokal funktioniert sie auf `http://127.0.0.1` (Service Worker sind auf Loopback-Adressen erlaubt). Die App ist über GitHub Pages veröffentlicht: `https://luci1234321.github.io/brain_test/`.
+
+## Updates veröffentlichen
+
+1. Änderungen im Projektordner committen und pushen: `git add -A`, `git commit -m "…"`, `git push`.
+2. GitHub Pages veröffentlicht den neuen Stand nach etwa einer Minute.
+3. Beim nächsten Start mit Internet lädt die App die neuen Dateien (der Service Worker arbeitet network-first). Ist die Version in `version.json` höher als die laufende, zeigt die App „Neue Version verfügbar – Jetzt neu laden“.
+
+Für ein neues Release: `package.json`, `version.js` und `version.json` auf dieselbe Version setzen und `CACHE_NAME` in `sw.js` erhöhen (z. B. `kopfraum-v4`). Neue Dateien, die offline verfügbar sein sollen, gehören zusätzlich in `PRECACHE` in `sw.js`.
 
 ## Lizenz
 

@@ -3,7 +3,7 @@
 
 import { NORMS } from './norms.js';
 import { IQ_ITEMS, IQ_ITEM_BY_ID, IQ_SECTIONS } from './iq-data.js';
-import { QUIZZES, QUIZ_BY_ID } from './data.js';
+import { QUIZZES, QUIZ_BY_ID, QUESTION_BY_ID } from './data.js';
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -286,10 +286,9 @@ export function getDailyMix(key = dateKey()) {
   const picks = DAILY_THEMES.map((quizId) => {
     const quiz = QUIZ_BY_ID[quizId];
     const index = Math.floor(rng() * quiz.questions.length);
+    const question = quiz.questions[index];
     return {
-      ...quiz.questions[index],
-      id: `${quizId}-${index}`,
-      quizId,
+      ...question,
       theme: quiz.subtitle,
       themeTitle: quiz.title,
       sourceIndex: index
@@ -299,7 +298,9 @@ export function getDailyMix(key = dateKey()) {
 }
 
 export function buildDailyQuiz(key = dateKey()) {
-  const questions = getDailyMix(key);
+  const questions = getDailyMix(key).map((question) =>
+    prepareQuestion(question, mulberry32(hashString(`kopfraum-daily-options-${key}-${question.id}`)))
+  );
   return {
     id: 'daily',
     title: 'Tagesmix',
@@ -316,22 +317,173 @@ export function buildDailyQuiz(key = dateKey()) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Quiz rounds: random pools, shuffled options, review training        */
+/* ------------------------------------------------------------------ */
+
+export const REVIEW_LIMIT = 10;
+
+/** Shuffle a question's four options and move the answer index along. */
+export function prepareQuestion(question, rng = Math.random) {
+  const order = shuffle(question.options.map((_, index) => index), rng);
+  return {
+    ...question,
+    options: order.map((index) => question.options[index]),
+    answer: order.indexOf(question.answer)
+  };
+}
+
+/** Draw a fresh round for a quiz: random pick from its pool plus shuffled options. */
+export function buildQuizRound(quiz, rng = Math.random) {
+  const size = Math.min(quiz.roundSize || quiz.questions.length, quiz.questions.length);
+  const picked = shuffle(quiz.questions, rng).slice(0, size).map((question) => prepareQuestion(question, rng));
+  return { ...quiz, questions: picked };
+}
+
+/** Build a training round from questions that were answered wrong last time. */
+export function buildReviewQuiz(questions, rng = Math.random) {
+  return {
+    id: 'review',
+    title: 'Fehlertraining',
+    subtitle: 'Falsche Fragen wiederholen',
+    description: 'Die Fragen, die du zuletzt nicht richtig beantwortet hast.',
+    icon: 'refresh',
+    accent: 'ink',
+    minutes: 3,
+    timer: 0,
+    isReview: true,
+    roundSize: questions.length,
+    questions: questions.map((question) => prepareQuestion(question, rng))
+  };
+}
+
+/** Update per-question statistics after a finished round. */
+export function applyQuestionResults(questionStats = {}, results = [], at = new Date().toISOString()) {
+  const next = { ...questionStats };
+  for (const { id, correct } of results) {
+    if (!id || !QUESTION_BY_ID[id]) continue;
+    const prev = next[id] || { attempts: 0, correct: 0, wrong: 0, lastCorrect: null, lastAt: null };
+    next[id] = {
+      attempts: prev.attempts + 1,
+      correct: prev.correct + (correct ? 1 : 0),
+      wrong: prev.wrong + (correct ? 0 : 1),
+      lastCorrect: !!correct,
+      lastAt: at
+    };
+  }
+  return next;
+}
+
+/** Questions whose most recent answer was wrong – most recently missed first. */
+export function pickWrongQuestions(questionStats = {}, limit = REVIEW_LIMIT) {
+  return Object.entries(questionStats)
+    .filter(([id, stat]) => stat && stat.lastCorrect === false && QUESTION_BY_ID[id])
+    .sort((a, b) => String(b[1].lastAt || '').localeCompare(String(a[1].lastAt || '')) || (b[1].wrong || 0) - (a[1].wrong || 0))
+    .slice(0, limit)
+    .map(([id]) => QUESTION_BY_ID[id]);
+}
+
+/** Count open wrong questions per quiz id. */
+export function wrongCountByQuiz(questionStats = {}) {
+  const counts = {};
+  for (const [id, stat] of Object.entries(questionStats)) {
+    if (!stat || stat.lastCorrect !== false || !QUESTION_BY_ID[id]) continue;
+    const quizId = QUESTION_BY_ID[id].quizId;
+    counts[quizId] = (counts[quizId] || 0) + 1;
+  }
+  return counts;
+}
+
+/** Accuracy per quiz theme based on per-question statistics. */
+export function topicAccuracy(questionStats = {}) {
+  const acc = {};
+  for (const [id, stat] of Object.entries(questionStats)) {
+    const question = QUESTION_BY_ID[id];
+    if (!question || !stat || !stat.attempts) continue;
+    const quizId = question.quizId;
+    if (!acc[quizId]) acc[quizId] = { attempts: 0, correct: 0 };
+    acc[quizId].attempts += stat.attempts;
+    acc[quizId].correct += stat.correct || 0;
+  }
+  for (const entry of Object.values(acc)) {
+    entry.pct = entry.attempts ? Math.round((entry.correct / entry.attempts) * 100) : 0;
+  }
+  return acc;
+}
+
+/* ------------------------------------------------------------------ */
+/* Activity: longest streak and calendar                               */
+/* ------------------------------------------------------------------ */
+
+export function longestStreak(dates = []) {
+  const keys = [...new Set(dates)].sort();
+  let best = 0;
+  let run = 0;
+  let previous = null;
+  for (const key of keys) {
+    run = previous && addDaysKey(previous, 1) === key ? run + 1 : 1;
+    previous = key;
+    if (run > best) best = run;
+  }
+  return best;
+}
+
+/**
+ * Weekly activity grid (Monday to Sunday per column). The last column contains endKey.
+ * Returns columns of day cells with key, active, today and future flags.
+ */
+export function buildActivityCalendar(dates = [], endKey = dateKey(), weeks = 12) {
+  const active = new Set(dates);
+  const [year, month, day] = endKey.split('-').map(Number);
+  const end = new Date(year, month - 1, day);
+  const weekday = (end.getDay() + 6) % 7;
+  const start = new Date(year, month - 1, day);
+  start.setDate(start.getDate() - weekday - (weeks - 1) * 7);
+  const columns = [];
+  let activeCount = 0;
+  for (let w = 0; w < weeks; w += 1) {
+    const week = [];
+    for (let d = 0; d < 7; d += 1) {
+      const cell = new Date(start.getFullYear(), start.getMonth(), start.getDate() + w * 7 + d);
+      const key = dateKey(cell);
+      const future = key > endKey;
+      const isActive = !future && active.has(key);
+      if (isActive) activeCount += 1;
+      week.push({ key, active: isActive, today: key === endKey, future });
+    }
+    columns.push(week);
+  }
+  return { columns, activeCount, weeks };
+}
+
+/* ------------------------------------------------------------------ */
 /* Data sanity helpers                                                 */
 /* ------------------------------------------------------------------ */
 
 export function validateContent() {
   const problems = [];
   const quizIds = new Set();
+  const questionIds = new Set();
+  const questionTexts = new Set();
   for (const quiz of QUIZZES) {
     if (quizIds.has(quiz.id)) problems.push(`Doppelte Quiz-ID: ${quiz.id}`);
     quizIds.add(quiz.id);
+    if (!Number.isInteger(quiz.roundSize) || quiz.roundSize < 1 || quiz.roundSize > quiz.questions.length) {
+      problems.push(`${quiz.id}: roundSize muss zwischen 1 und der Poolgröße (${quiz.questions.length}) liegen`);
+    }
     quiz.questions.forEach((question, index) => {
       const where = `${quiz.id}[${index}]`;
+      if (!question.id || questionIds.has(question.id)) problems.push(`${where}: fehlende oder doppelte Fragen-ID`);
+      questionIds.add(question.id);
+      if (typeof question.q !== 'string' || question.q.trim().length < 5) problems.push(`${where}: Fragetext fehlt`);
+      if (questionTexts.has(question.q)) problems.push(`${where}: doppelte Frage`);
+      questionTexts.add(question.q);
       if (!Array.isArray(question.options) || question.options.length !== 4) problems.push(`${where}: braucht genau 4 Optionen`);
+      else if (new Set(question.options).size !== 4) problems.push(`${where}: Optionen müssen verschieden sein`);
       if (!Number.isInteger(question.answer) || question.answer < 0 || question.answer >= question.options.length) problems.push(`${where}: ungültiger Antwortindex`);
-      if (!question.explain) problems.push(`${where}: Erklärung fehlt`);
+      if (typeof question.explain !== 'string' || question.explain.length <= 30) problems.push(`${where}: Erklärung fehlt oder ist zu kurz`);
     });
   }
+  if (QUIZZES.length < 10) problems.push(`Mindestens 10 Quizze erwartet, gefunden ${QUIZZES.length}`);
 
   const itemIds = new Set();
   for (const item of IQ_ITEMS) {

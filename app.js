@@ -4,9 +4,12 @@
 import { QUIZZES, QUIZ_BY_ID, IQ_DOMAIN_META } from './data.js';
 import { IQ_SECTIONS, IQ_ITEMS, IQ_ITEM_BY_ID, IQ_META, REFERENCES } from './iq-data.js';
 import {
-  evaluateIq, scoreQuiz, quizResultMessage, buildDailyQuiz,
+  evaluateIq, scoreQuiz, quizResultMessage, buildDailyQuiz, buildQuizRound, buildReviewQuiz,
+  pickWrongQuestions, applyQuestionResults, wrongCountByQuiz, topicAccuracy,
+  longestStreak, buildActivityCalendar, REVIEW_LIMIT,
   dateKey, addDaysKey, formatDecimal, clamp, shuffle
 } from './scoring.js';
+import { APP_VERSION, APP_STAND } from './version.js';
 
 /* ------------------------------------------------------------------ */
 /* Constants & helpers                                                 */
@@ -14,6 +17,7 @@ import {
 
 const STORE_KEY = 'kopfraum.store.v1';
 const ACTIVE_IQ_KEY = 'kopfraum.iq.active.v1';
+const THEME_KEY = 'kopfraum.theme.v1';
 const app = document.getElementById('app');
 const modalRoot = document.getElementById('modal-root');
 const toastEl = document.getElementById('toast');
@@ -25,6 +29,12 @@ const ICONS = {
   flask: '<path d="M9 3h6"/><path d="M10 3v6l-5 8.5A2 2 0 0 0 6.7 21h10.6a2 2 0 0 0 1.7-3.5L14 9V3"/><path d="M7.5 16h9"/>',
   globe: '<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
   bolt: '<path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/>',
+  landmark: '<path d="M3 21h18M5 21V10M9.5 21V10M14.5 21V10M19 21V10"/><path d="M2 10h20L12 3 2 10z"/>',
+  palette: '<path d="M12 3a9 9 0 1 0 0 18h1.5a2 2 0 0 0 0-4H12a2 2 0 0 1 0-4h4a5 5 0 0 0 5-5c0-3-4-5-9-5z"/><circle cx="7.5" cy="11.5" r="1"/><circle cx="10" cy="7.5" r="1"/><circle cx="15" cy="7.5" r="1"/>',
+  film: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 5v14M17 5v14M3 9.5h4M3 14.5h4M17 9.5h4M17 14.5h4"/>',
+  puzzle: '<path d="M9 3h4a1 1 0 0 1 1 1v2.2a1.8 1.8 0 1 0 1.8 1.8H18a1 1 0 0 1 1 1v4h-2.2a1.8 1.8 0 1 0-1.8 1.8V18a1 1 0 0 1-1 1H9v-2.2A1.8 1.8 0 1 0 7.2 15H5V9h2.2A1.8 1.8 0 1 0 9 7.2V3z"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/>',
   calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/>',
   home: '<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10M9.5 20v-6h5v6"/>',
   target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2"/>',
@@ -106,8 +116,9 @@ function safeRemove(key) {
 
 function freshStore() {
   return {
-    version: 1,
+    version: 2,
     quizStats: {},
+    questionStats: {},
     quizHistory: [],
     iqHistory: [],
     lastIqResult: null,
@@ -350,6 +361,7 @@ function renderHeader(activeTab) {
         ${brandMarkup()}
         <nav class="desktop-nav" aria-label="Hauptnavigation">${links}</nav>
         <div class="header-actions">
+          ${renderThemeButton()}
           <button class="install-btn" type="button" data-action="install" aria-label="App installieren">${icon('download')}<span>App installieren</span></button>
         </div>
       </div>
@@ -393,7 +405,7 @@ function renderFooter() {
       </div>
       <div class="footer-meta container">
         <p>Kopfraum ist ein Bildungs- und Freizeitprojekt. Der IQ-Test ist keine klinische Diagnose und ersetzt keinen professionellen Test. IQ-Batterie adaptiert vom Open-Source Psychometrics Project (FSIQ 0.1), Lizenz CC BY-NC-SA 4.0.</p>
-        <span>© ${new Date().getFullYear()} Kopfraum</span>
+        <span>Version ${APP_VERSION} · © ${new Date().getFullYear()} Kopfraum</span>
       </div>
     </footer>`;
 }
@@ -521,7 +533,7 @@ function renderDomainCards() {
 
 function renderQuizCard(quiz, index) {
   const stat = store.quizStats[quiz.id];
-  const best = stat && stat.plays > 0 ? `Bestwert ${stat.best}/${quiz.questions.length}` : '';
+  const best = stat && stat.plays > 0 ? `Bestwert ${stat.best}/${quiz.roundSize}` : '';
   const time = quiz.timer ? `${quiz.timer} Sek. pro Frage` : `${quiz.minutes} Min`;
   return `
     <a class="quiz-card accent-${quiz.accent}" href="#/quiz/${quiz.id}">
@@ -531,7 +543,7 @@ function renderQuizCard(quiz, index) {
         <h3>${quiz.title}</h3>
         <p>${quiz.description}</p>
       </div>
-      <div class="quiz-meta"><span>${icon('grid')} ${quiz.questions.length} Fragen</span><span>${icon('clock')} ${time}</span>${best ? `<span class="best-chip">${icon('trophy')} ${best}</span>` : ''}</div>
+      <div class="quiz-meta"><span>${icon('grid')} ${quiz.roundSize} von ${quiz.questions.length} Fragen</span><span>${icon('clock')} ${time}</span>${best ? `<span class="best-chip">${icon('trophy')} ${best}</span>` : ''}</div>
       <div class="quiz-go"><span>${stat && stat.plays > 0 ? 'Nochmal spielen' : 'Loslegen'}</span>${icon('arrowRight')}</div>
     </a>`;
 }
@@ -601,7 +613,7 @@ function renderHome() {
           <span class="eyebrow"><span class="eyebrow-dot"></span> Für zwischendurch</span>
           <h2 class="section-title">Kurze Runde? Los.</h2>
         </div>
-        <p class="section-lead">Sechs Quizze, sechs Themen, sofortiges Feedback mit Erklärung. Kein Ernst, keine Note – nur ein bisschen mehr Wissen als vorher.</p>
+        <p class="section-lead">${QUIZZES.length} Quizze, ${QUIZZES.length} Themen, sofortiges Feedback mit Erklärung. Jede Runde zieht neue Fragen aus einem großen Pool – kein Ernst, keine Note, nur ein bisschen mehr Wissen als vorher.</p>
       </div>
 
       <a class="daily-card" href="#/quiz/daily">
@@ -615,6 +627,7 @@ function renderHome() {
         <div class="daily-cta"><span>${daily ? 'Nochmal' : 'Spielen'}</span>${icon('arrowRight')}</div>
       </a>
 
+      ${renderReviewCard()}
       <div class="quiz-grid">${QUIZZES.map(renderQuizCard).join('')}</div>
       <p class="quiz-note">${icon('info')} Die kurzen Quizze sind reine Unterhaltung und kein IQ-Test.</p>
     </section>
@@ -752,6 +765,7 @@ function renderMethodology() {
         <span class="eyebrow"><span class="eyebrow-dot"></span> Methodik & Quellen</span>
         <h1 class="method-title">So entsteht dein Ergebnis.</h1>
         <p class="method-lead">Kopfraum denkt sich keine IQ-Zahlen aus. Der Test übernimmt eine offene, empirisch normierte Batterie, wertet sie nach den Originalregeln aus und zeigt die Unsicherheit seines Ergebnisses. Hier steht alles, was du darüber wissen musst – auch die Schwächen.</p>
+        <p class="method-stand">Stand: ${APP_STAND} · Version ${APP_VERSION}</p>
       </header>
 
       <div class="method-stats">
@@ -859,7 +873,7 @@ function renderMethodology() {
             <div class="license-box">
               <h3>Lizenz und Namensnennung</h3>
               <p>Die IQ-Batterie, ihre Aufgabenbilder und die Normdaten stammen vom Open-Source Psychometrics Project und stehen unter <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank" rel="noopener noreferrer">CC BY-NC-SA 4.0</a>. Diese deutsche Anpassung wird unter derselben Lizenz weitergegeben: Namensnennung, nicht kommerziell, Weitergabe unter gleichen Bedingungen.</p>
-              <p>Kopfraum steht in keiner Verbindung zum Open-Source Psychometrics Project. Die sechs kurzen Quizze sind eigene Inhalte und dienen nur der Unterhaltung; sie sind kein psychometrisches Verfahren.</p>
+              <p>Kopfraum steht in keiner Verbindung zum Open-Source Psychometrics Project. Die kurzen Quizze sind eigene Inhalte und dienen nur der Unterhaltung; sie sind kein psychometrisches Verfahren.</p>
             </div>
           </section>
 
@@ -1581,7 +1595,19 @@ function renderIqResult() {
 function startQuizPlay(quizId) {
   let quiz;
   if (quizId === 'daily') quiz = buildDailyQuiz(dateKey());
-  else quiz = QUIZ_BY_ID[quizId];
+  else if (quizId === 'review') {
+    const pool = pickWrongQuestions(store.questionStats, REVIEW_LIMIT);
+    if (!pool.length) {
+      state.quiz = null;
+      toast('Keine falschen Fragen offen. Stark!');
+      location.replace('#/quizze');
+      return;
+    }
+    quiz = buildReviewQuiz(pool);
+  } else {
+    const base = QUIZ_BY_ID[quizId];
+    quiz = base ? buildQuizRound(base) : null;
+  }
   if (!quiz) {
     state.quiz = null;
     location.replace('#/quizze');
@@ -1662,27 +1688,49 @@ function finishQuiz() {
   const quiz = qz.quiz;
   const result = scoreQuiz(quiz, qz.answers);
   const now = new Date();
+  const isReview = !!quiz.isReview;
   const previousBest = store.quizStats[quiz.id]?.best ?? -1;
-  const newBest = !quiz.isDaily && (previousBest < 0 || result.correct > previousBest);
-  const stat = store.quizStats[quiz.id] || { plays: 0, best: 0 };
-  stat.plays += 1;
-  stat.best = Math.max(stat.best || 0, result.correct);
-  store.quizStats[quiz.id] = stat;
+  const newBest = !quiz.isDaily && !isReview && (previousBest < 0 || result.correct > previousBest);
+  if (!quiz.isDaily && !isReview) {
+    const stat = store.quizStats[quiz.id] || { plays: 0, best: 0 };
+    stat.plays += 1;
+    stat.best = Math.max(stat.best || 0, result.correct);
+    store.quizStats[quiz.id] = stat;
+  }
+  const iso = now.toISOString();
+  store.questionStats = applyQuestionResults(
+    store.questionStats,
+    quiz.questions.map((question, index) => ({ id: question.id, correct: qz.answers[index] === question.answer })),
+    iso
+  );
   store.quizHistory.push({
-    quizId: quiz.id, title: quiz.title, date: now.toISOString(),
-    correct: result.correct, total: result.total, pct: result.pct
+    quizId: quiz.id, title: quiz.title, date: iso,
+    correct: result.correct, total: result.total, pct: result.pct,
+    mode: quiz.isDaily ? 'daily' : isReview ? 'review' : 'round'
   });
   store.quizHistory = store.quizHistory.slice(-60);
   store.lastQuizResult = {
     quizId: quiz.id,
+    title: quiz.title,
+    subtitle: quiz.subtitle,
+    accent: quiz.accent,
     dateKey: quiz.isDaily ? quiz.dateKey : dateKey(now),
-    date: now.toISOString(),
+    date: iso,
     answers: qz.answers,
     correct: result.correct,
     total: result.total,
     pct: result.pct,
     newBest,
-    isDaily: !!quiz.isDaily
+    isDaily: !!quiz.isDaily,
+    isReview,
+    snapshot: quiz.questions.map((question) => ({
+      id: question.id,
+      theme: question.theme || null,
+      q: question.q,
+      options: question.options,
+      answer: question.answer,
+      explain: question.explain
+    }))
   };
   recordActivity(now);
   saveStore();
@@ -1769,7 +1817,7 @@ function renderQuizPlay() {
           ${feedbackHtml}
         </div>
       </div>
-      <p class="focus-foot">${quiz.timer ? 'Kopfrechnen auf Zeit · 15 Sekunden pro Frage' : 'Kopfraum Quiz · sofortiges Feedback mit Erklärung'}</p>
+      <p class="focus-foot">${quiz.timer ? 'Kopfrechnen auf Zeit · 15 Sekunden pro Frage' : quiz.isReview ? 'Fehlertraining · richtige Antworten verschwinden aus der Liste' : 'Kopfraum Quiz · sofortiges Feedback mit Erklärung'}</p>
     </div>`;
 }
 
@@ -1798,15 +1846,36 @@ function renderDailyCard() {
     </a>`;
 }
 
+function wrongQuestionTotal() {
+  return pickWrongQuestions(store.questionStats, 1000).length;
+}
+
+function renderReviewCard() {
+  const open = wrongQuestionTotal();
+  if (!open) return '';
+  return `
+    <a class="daily-card review-card" href="#/quiz/review">
+      <div class="daily-icon review-icon">${icon('refresh')}</div>
+      <div class="daily-copy">
+        <span class="daily-badge">Fehlertraining</span>
+        <h3>Falsche Fragen wiederholen</h3>
+        <p>${open === 1 ? 'Eine Frage aus deinen letzten Runden wartet' : `${open} Fragen aus deinen letzten Runden warten`}. Richtig beantwortet – und sie verschwinden aus der Liste.</p>
+        <div class="daily-meta"><span>${icon('refresh')} bis zu ${Math.min(open, REVIEW_LIMIT)} Fragen</span><span>${icon('clock')} ca. 3 Min</span></div>
+      </div>
+      <div class="daily-cta"><span>Üben</span>${icon('arrowRight')}</div>
+    </a>`;
+}
+
 function renderQuizzes() {
   return `
     <div class="container page-container">
       <header class="page-head">
         <span class="eyebrow"><span class="eyebrow-dot"></span> Quizzes für zwischendurch</span>
         <h1 class="page-title">Kurze Runde? <span class="hl">Los.</span></h1>
-        <p class="page-lead">Sechs Themen, sechs Quizze, sofortiges Feedback mit Erklärung. Starte mit dem Tagesmix oder such dir ein Thema aus.</p>
+        <p class="page-lead">${QUIZZES.length} Themen, ${QUIZZES.length} Quizze, sofortiges Feedback mit Erklärung. Jede Runde zieht zufällige Fragen aus dem Pool und mischt die Antworten. Starte mit dem Tagesmix oder such dir ein Thema aus.</p>
       </header>
       ${renderDailyCard()}
+      ${renderReviewCard()}
       <div class="quiz-grid">${QUIZZES.map(renderQuizCard).join('')}</div>
       <p class="quiz-note">${icon('info')} Die kurzen Quizze sind reine Unterhaltung und kein IQ-Test. Dein Bestwert bleibt auf diesem Gerät gespeichert.</p>
     </div>`;
@@ -1826,35 +1895,68 @@ function confettiMarkup() {
   return `<div class="confetti" aria-hidden="true">${pieces}</div>`;
 }
 
+function quizResultQuestions(record) {
+  if (Array.isArray(record.snapshot) && record.snapshot.length) return record.snapshot;
+  const legacy = quizForRecord(record);
+  if (!legacy) return null;
+  return legacy.questions.slice(0, record.total).map((question) => ({
+    id: question.id || null,
+    theme: question.theme || null,
+    q: question.q,
+    options: question.options,
+    answer: question.answer,
+    explain: question.explain
+  }));
+}
+
 function renderQuizResult(quizId) {
   const record = store.lastQuizResult;
-  const quiz = quizForRecord(record);
-  if (!record || !quiz || record.quizId !== quizId) return '';
+  if (!record || record.quizId !== quizId) return '';
+  const questions = quizResultQuestions(record);
+  if (!questions) return '';
+  const meta = {
+    subtitle: record.subtitle || '',
+    accent: record.accent || 'lime'
+  };
   const message = quizResultMessage(record.pct);
   const dateText = record.isDaily
     ? formatTodayLong(new Date(record.date))
     : formatDate(record.date, { day: '2-digit', month: 'long', year: 'numeric' });
+  const openWrong = wrongQuestionTotal();
 
-  const review = quiz.questions.map((question, index) => {
+  const review = questions.map((question, index) => {
     const given = record.answers[index];
     const ok = given === question.answer;
-    const yourText = given === null || given === undefined ? 'Keine Antwort' : question.options[given];
+    const yourText = given === null || given === undefined || !question.options[given] ? 'Keine Antwort' : question.options[given];
     const yourTag = `<span class="answer-tag ${ok ? 'correct' : 'wrong'}">${icon(ok ? 'check' : 'x')} ${yourText}</span>`;
     const correctTag = ok ? '' : `<span class="answer-arrow">${icon('arrowRight')}</span><span class="answer-tag correct">${icon('check')} ${question.options[question.answer]}</span>`;
+    const themeTag = record.isDaily && question.theme ? ` · ${question.theme}` : '';
     return `
       <div class="review-item answer-review-item">
-        <div class="review-head"><span class="review-qnum">Frage ${index + 1}</span><span class="review-points ${ok ? 'pos' : 'neg'}">${ok ? '+1' : '0'} Pkt.</span></div>
+        <div class="review-head"><span class="review-qnum">Frage ${index + 1}${themeTag}</span><span class="review-points ${ok ? 'pos' : 'neg'}">${ok ? '+1' : '0'} Pkt.</span></div>
         <p class="review-prompt">${question.q}</p>
         <div class="answer-pair">${yourTag}${correctTag}</div>
         <p class="answer-explain">${question.explain}</p>
       </div>`;
   }).join('');
 
+  const replayHref = `#/quiz/${record.quizId}`;
+  let primaryAction;
+  let secondaryReplay = '';
+  if (openWrong > 0) {
+    primaryAction = `<a class="btn btn-primary btn-lg" href="#/quiz/review">${icon('refresh')} ${record.isReview ? `Noch ${openWrong} falsche üben` : `Falsche Fragen üben (${openWrong})`}</a>`;
+    if (!record.isReview) secondaryReplay = `<a class="btn btn-secondary btn-lg" href="${replayHref}">${icon('refresh')} Nochmal spielen</a>`;
+  } else if (record.isReview) {
+    primaryAction = `<a class="btn btn-primary btn-lg" href="#/quizze">${icon('grid')} Zu den Quizzen</a>`;
+  } else {
+    primaryAction = `<a class="btn btn-primary btn-lg" href="${replayHref}">${icon('refresh')} Nochmal spielen</a>`;
+  }
+
   return `
     <div class="container page-container quiz-result-page">
       ${record.pct >= 80 ? confettiMarkup() : ''}
-      <div class="result-topline"><span class="eyebrow"><span class="eyebrow-dot"></span> ${record.isDaily ? 'Tagesmix' : quiz.subtitle}</span><a class="back-link inline" href="#/quizze">${icon('arrowLeft')} Alle Quizze</a></div>
-      <section class="quiz-result-hero accent-${quiz.accent}">
+      <div class="result-topline"><span class="eyebrow"><span class="eyebrow-dot"></span> ${record.isDaily ? 'Tagesmix' : meta.subtitle}</span><a class="back-link inline" href="#/quizze">${icon('arrowLeft')} Alle Quizze</a></div>
+      <section class="quiz-result-hero accent-${meta.accent}">
         <div class="qr-copy">
           <span class="qr-date">${dateText}</span>
           <h1 class="qr-title">${message.title}</h1>
@@ -1862,6 +1964,7 @@ function renderQuizResult(quizId) {
           <div class="qr-meta">
             <span>${icon('check')} ${record.correct} von ${record.total} richtig</span>
             ${record.newBest ? `<span class="new-best">${icon('trophy')} Neuer Bestwert</span>` : `<span>${icon('sparkles')} ${formatPct(record.pct)} Trefferquote</span>`}
+            ${record.isReview ? (openWrong > 0 ? `<span>${icon('refresh')} ${openWrong} offen</span>` : `<span>${icon('check')} Alle falschen Fragen sitzen</span>`) : ''}
           </div>
         </div>
         <div class="qr-ring" style="--pct:${record.pct}" role="img" aria-label="${record.pct} Prozent richtig beantwortet">
@@ -1870,7 +1973,9 @@ function renderQuizResult(quizId) {
       </section>
 
       <div class="result-actions quiz-result-actions">
-        <a class="btn btn-primary btn-lg" href="#/quiz/${record.quizId}">${icon('refresh')} Nochmal spielen</a>
+        ${primaryAction}
+        ${secondaryReplay}
+        ${record.isReview ? `<a class="btn btn-secondary btn-lg" href="#/fortschritt">${icon('chart')} Zum Fortschritt</a>` : ''}
         <a class="btn btn-secondary btn-lg" href="#/quizze">${icon('grid')} Anderes Quiz</a>
         <button class="btn btn-secondary btn-lg" type="button" data-action="share-quiz">${icon('share')} Teilen</button>
       </div>
@@ -1911,6 +2016,11 @@ function renderProgress() {
   const latestIq = store.iqHistory[store.iqHistory.length - 1];
   const recentHistory = [...history].reverse();
   const avgPct = history.length ? Math.round(history.reduce((sum, entry) => sum + entry.pct, 0) / history.length) : 0;
+  const topicStats = topicAccuracy(store.questionStats);
+  const wrongByQuiz = wrongCountByQuiz(store.questionStats);
+  const openWrong = Object.values(wrongByQuiz).reduce((sum, count) => sum + count, 0);
+  const bestStreak = longestStreak(store.activityDates);
+  const calendar = buildActivityCalendar(store.activityDates, dateKey(), 12);
 
   const iqRows = [...store.iqHistory].reverse().slice(0, 6).map((entry) => {
     const position = clamp(((entry.iq - 55) / (145 - 55)) * 100, 2, 100);
@@ -1931,7 +2041,7 @@ function renderProgress() {
       <div class="quiz-stat-row">
         <span class="qs-name"><span class="qs-dot accent-${quiz.accent}"></span>${quiz.title}</span>
         <span class="qs-plays">${stat && stat.plays ? `${stat.plays}× gespielt` : 'noch nicht'}</span>
-        <span class="qs-best">${stat && stat.plays ? `${stat.best}/${quiz.questions.length}` : '–'}</span>
+        <span class="qs-best">${stat && stat.plays ? `${stat.best}/${quiz.roundSize}` : '–'}</span>
       </div>`;
   }).join('');
 
@@ -1941,6 +2051,38 @@ function renderProgress() {
       <span class="recent-score">${entry.correct}/${entry.total}</span>
       <span class="recent-pct">${entry.pct}%</span>
     </div>`).join('');
+
+  const topicRows = QUIZZES.filter((quiz) => topicStats[quiz.id]?.attempts).map((quiz) => {
+    const topic = topicStats[quiz.id];
+    return `
+      <div class="topic-row">
+        <div class="topic-top"><span class="qs-name"><span class="qs-dot accent-${quiz.accent}"></span>${quiz.title}</span><span class="topic-pct">${topic.pct}%</span></div>
+        <div class="topic-bar"><div class="topic-fill accent-${quiz.accent}" style="width:${clamp(topic.pct, 2, 100)}%"></div></div>
+        <span class="topic-sub">${topic.correct} von ${topic.attempts} ${topic.attempts === 1 ? 'Antwort' : 'Antworten'} richtig</span>
+      </div>`;
+  }).join('');
+
+  const wrongRows = QUIZZES.filter((quiz) => wrongByQuiz[quiz.id]).map((quiz) => `
+    <div class="wrong-row">
+      <span class="qs-name"><span class="qs-dot accent-${quiz.accent}"></span>${quiz.title}</span>
+      <span class="wrong-count">${wrongByQuiz[quiz.id]} ${wrongByQuiz[quiz.id] === 1 ? 'Frage' : 'Fragen'}</span>
+    </div>`).join('');
+
+  const trendEntries = history.slice(-12);
+  const trendBars = trendEntries.map((entry) => {
+    const mode = entry.mode === 'daily' ? 'daily' : entry.mode === 'review' ? 'review' : 'round';
+    const day = formatDate(entry.date, { day: '2-digit', month: '2-digit' });
+    return `<div class="trend-col" title="${entry.title} · ${day}: ${entry.correct}/${entry.total} (${entry.pct}%)">
+      <div class="trend-track"><div class="trend-bar is-${mode}" style="height:${Math.max(6, entry.pct)}%"></div></div>
+      <span class="trend-val">${entry.pct}</span>
+    </div>`;
+  }).join('');
+
+  const calCells = calendar.columns.map((week) => `<div class="cal-week">${week.map((cell) => {
+    const date = new Date(`${cell.key}T12:00:00`);
+    const label = formatDate(date, { day: '2-digit', month: 'long', year: 'numeric' });
+    return `<span class="cal-day${cell.active ? ' is-active' : ''}${cell.today ? ' is-today' : ''}${cell.future ? ' is-future' : ''}" title="${label}${cell.active ? ' · aktiv' : ''}"></span>`;
+  }).join('')}</div>`).join('');
 
   return `
     <div class="container page-container">
@@ -1971,8 +2113,45 @@ function renderProgress() {
         </section>
       </div>
 
+      <div class="progress-grid progress-grid-extra">
+        <section class="panel">
+          <div class="panel-head"><h2 class="panel-title">Trefferquote pro Thema</h2><p class="panel-sub">Alle Antworten aus deinen Quizrunden, Tagesmixen und Fehlertrainings – nach Thema.</p></div>
+          ${topicRows ? `<div class="topic-list">${topicRows}</div>` : `<div class="panel-empty"><p>Sobald du ein Quiz beendest, siehst du hier, welche Themen dir liegen.</p><a class="btn btn-secondary" href="#/quizze">${icon('grid')} Quiz auswählen</a></div>`}
+        </section>
+
+        <section class="panel">
+          <div class="panel-head row-head"><div><h2 class="panel-title">Fehlertraining</h2><p class="panel-sub">Fragen, deren letzte Antwort falsch war. Eine richtige Antwort im Training hakt sie ab.</p></div><span class="panel-chip">${openWrong} offen</span></div>
+          ${openWrong > 0
+            ? `<div class="wrong-list">${wrongRows}</div><div class="panel-cta"><a class="btn btn-primary" href="#/quiz/review">${icon('refresh')} Fehlertraining starten (${Math.min(openWrong, REVIEW_LIMIT)})</a></div>`
+            : `<div class="panel-empty"><p>${Object.keys(store.questionStats).length ? 'Keine falschen Fragen offen – stark! Beantworte ein Quiz, um neue zu sammeln.' : 'Noch keine Fragen beantwortet. Nach deiner ersten Quizrunde landen falsche Fragen automatisch hier.'}</p><a class="btn btn-secondary" href="#/quizze">${icon('grid')} Quiz spielen</a></div>`}
+        </section>
+      </div>
+
+      <section class="panel activity-panel">
+        <div class="panel-head row-head">
+          <div><h2 class="panel-title">Aktivität & Verlauf</h2><p class="panel-sub">Deine letzten ${trendEntries.length} Quizrunden und die letzten 12 Wochen auf einen Blick.</p></div>
+          <span class="panel-chip">${icon('flame')} Längste Serie: ${bestStreak} ${bestStreak === 1 ? 'Tag' : 'Tage'}</span>
+        </div>
+        <div class="activity-grid">
+          <div class="activity-block">
+            <h3 class="recent-title">Trefferquote der letzten Runden</h3>
+            ${trendEntries.length
+              ? `<div class="trend-chart" role="img" aria-label="Balkendiagramm der Trefferquote der letzten ${trendEntries.length} Runden">${trendBars}</div><div class="trend-axis"><span>${formatDate(trendEntries[0].date, { day: '2-digit', month: 'short' })}</span><span>${formatDate(trendEntries[trendEntries.length - 1].date, { day: '2-digit', month: 'short' })}</span></div><div class="trend-legend"><span><i class="is-round"></i>Quiz</span><span><i class="is-daily"></i>Tagesmix</span><span><i class="is-review"></i>Fehlertraining</span></div>`
+              : `<p class="panel-empty-text">Noch keine Quizrunden gespeichert.</p>`}
+          </div>
+          <div class="activity-block">
+            <h3 class="recent-title">Deine letzten 12 Wochen</h3>
+            <div class="calendar-wrap">
+              <div class="cal-grid" role="img" aria-label="Kalender der letzten 12 Wochen mit ${calendar.activeCount} aktiven Tagen">${calCells}</div>
+              <div class="cal-legend"><span class="cal-day"></span> inaktiv <span class="cal-day is-active"></span> aktiv <span class="cal-day is-today"></span> heute</div>
+            </div>
+            <p class="activity-note">${icon('flame')} ${calendar.activeCount} aktive ${calendar.activeCount === 1 ? 'Tag' : 'Tage'} in 12 Wochen · aktuelle Serie: ${streak} ${streak === 1 ? 'Tag' : 'Tage'}</p>
+          </div>
+        </div>
+      </section>
+
       <section class="danger-zone">
-        <div><h3>Lokale Daten löschen</h3><p>Entfernt IQ-Verlauf, Quiz-Bestwerte, Serie und einen laufenden Test aus diesem Browser. Das lässt sich nicht rückgängig machen.</p></div>
+        <div><h3>Lokale Daten löschen</h3><p>Entfernt IQ-Verlauf, Quiz-Bestwerte, Fragenstatistik, Serie und einen laufenden Test aus diesem Browser. Das lässt sich nicht rückgängig machen.</p></div>
         <button class="btn btn-danger-outline" type="button" data-action="reset-data">${icon('refresh')} Alle Daten löschen</button>
       </section>
     </div>`;
@@ -2016,11 +2195,11 @@ function shareIqResult() {
 
 function shareQuizResult() {
   const record = store.lastQuizResult;
-  const quiz = quizForRecord(record);
-  if (!record || !quiz) return;
+  if (!record) return;
+  const title = record.title || (record.isDaily ? 'Tagesmix' : quizForRecord(record)?.title) || 'Quiz';
   shareContent({
-    title: `Kopfraum Quiz – ${record.isDaily ? 'Tagesmix' : quiz.title}`,
-    text: `Ich habe beim Quiz „${record.isDaily ? 'Tagesmix' : quiz.title}“ ${record.correct} von ${record.total} Fragen richtig beantwortet (${record.pct} %). Schaffst du mehr?`
+    title: `Kopfraum Quiz – ${title}`,
+    text: `Ich habe beim Quiz „${title}“ ${record.correct} von ${record.total} Fragen richtig beantwortet (${record.pct} %). Schaffst du mehr?`
   });
 }
 
@@ -2060,7 +2239,7 @@ async function handleInstall() {
 function resetAllData() {
   openConfirm({
     title: 'Alle lokalen Daten löschen?',
-    text: 'IQ-Verlauf, Quiz-Bestwerte, Serie und ein laufender Test werden aus diesem Browser entfernt. Das lässt sich nicht rückgängig machen.',
+    text: 'IQ-Verlauf, Quiz-Bestwerte, Fragenstatistik, Serie und ein laufender Test werden aus diesem Browser entfernt. Das lässt sich nicht rückgängig machen.',
     confirmLabel: 'Alles löschen',
     cancelLabel: 'Behalten',
     tone: 'danger',
@@ -2134,6 +2313,7 @@ app.addEventListener('click', (event) => {
     case 'share-quiz': shareQuizResult(); break;
     case 'install': handleInstall(); break;
     case 'reset-data': resetAllData(); break;
+    case 'theme-toggle': toggleTheme(); break;
     default: break;
   }
 });
@@ -2155,6 +2335,7 @@ document.addEventListener('keydown', (event) => {
 });
 
 document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) checkForUpdate();
   if (!activeIq) return;
   if (document.hidden) {
     pauseIqTimer();
@@ -2164,6 +2345,8 @@ document.addEventListener('visibilitychange', () => {
     if (el) el.textContent = formatDuration(Math.floor(getIqElapsedMs() / 1000));
   }
 });
+
+window.addEventListener('online', () => checkForUpdate(true));
 
 window.addEventListener('pagehide', () => {
   if (activeIq) pauseIqTimer();
@@ -2178,6 +2361,88 @@ window.addEventListener('appinstalled', () => {
   state.installPrompt = null;
   toast('Kopfraum wurde installiert.');
 });
+
+/* ------------------------------------------------------------------ */
+/* Theme (light / dark)                                                */
+/* ------------------------------------------------------------------ */
+
+function storedTheme() {
+  const value = safeRead(THEME_KEY);
+  return value === 'dark' || value === 'light' ? value : null;
+}
+
+function systemTheme() {
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function effectiveTheme() {
+  return storedTheme() || document.documentElement.dataset.theme || systemTheme();
+}
+
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', theme === 'dark' ? '#0E1512' : '#15231B');
+  document.querySelectorAll('[data-action="theme-toggle"]').forEach((button) => {
+    const dark = theme === 'dark';
+    button.innerHTML = icon(dark ? 'sun' : 'moon');
+    button.setAttribute('aria-label', dark ? 'Helles Design aktivieren' : 'Dunkles Design aktivieren');
+    button.setAttribute('title', dark ? 'Helles Design' : 'Dunkles Design');
+  });
+}
+
+function renderThemeButton() {
+  const dark = effectiveTheme() === 'dark';
+  return `<button class="icon-btn theme-toggle" type="button" data-action="theme-toggle" aria-label="${dark ? 'Helles Design aktivieren' : 'Dunkles Design aktivieren'}" title="${dark ? 'Helles Design' : 'Dunkles Design'}">${icon(dark ? 'sun' : 'moon')}</button>`;
+}
+
+function toggleTheme() {
+  const next = effectiveTheme() === 'dark' ? 'light' : 'dark';
+  safeWrite(THEME_KEY, next);
+  applyTheme(next);
+}
+
+function initTheme() {
+  const theme = storedTheme() || systemTheme();
+  applyTheme(theme);
+  window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
+    if (!storedTheme()) applyTheme(systemTheme());
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Update hint                                                         */
+/* ------------------------------------------------------------------ */
+
+let lastUpdateCheck = 0;
+
+function showUpdateBanner() {
+  if (document.getElementById('update-banner')) return;
+  const banner = document.createElement('div');
+  banner.id = 'update-banner';
+  banner.className = 'update-banner';
+  banner.setAttribute('role', 'status');
+  banner.innerHTML = `<span>Neue Version verfügbar.</span><button class="btn btn-lime btn-sm" type="button" data-update-action="reload">Jetzt neu laden</button><button class="icon-btn update-close" type="button" data-update-action="dismiss" aria-label="Hinweis schließen">${icon('x')}</button>`;
+  banner.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-update-action]');
+    if (!button) return;
+    if (button.dataset.updateAction === 'reload') location.reload();
+    else banner.remove();
+  });
+  document.body.appendChild(banner);
+}
+
+async function checkForUpdate(force = false) {
+  const now = Date.now();
+  if (!force && now - lastUpdateCheck < 60000) return;
+  lastUpdateCheck = now;
+  try {
+    const response = await fetch(`./version.json?ts=${now}`, { cache: 'no-store' });
+    if (!response.ok) return;
+    const data = await response.json();
+    if (data && data.version && data.version !== APP_VERSION) showUpdateBanner();
+  } catch { /* offline or no version file – nothing to do */ }
+}
 
 /* ------------------------------------------------------------------ */
 /* Boot                                                                */
@@ -2204,13 +2469,22 @@ async function loadAssets() {
 async function registerServiceWorker() {
   if (!('serviceWorker' in navigator) || !['http:', 'https:'].includes(location.protocol)) return;
   try {
-    await navigator.serviceWorker.register('./sw.js');
+    const registration = await navigator.serviceWorker.register('./sw.js');
+    registration.addEventListener('updatefound', () => {
+      const worker = registration.installing;
+      if (!worker) return;
+      worker.addEventListener('statechange', () => {
+        if (worker.state === 'installed' && navigator.serviceWorker.controller) checkForUpdate(true);
+      });
+    });
+    checkForUpdate(true);
   } catch (error) {
     console.warn('Service Worker konnte nicht registriert werden.', error);
   }
 }
 
 async function init() {
+  initTheme();
   window.addEventListener('hashchange', handleRoute);
   await loadAssets();
   if (!location.hash) history.replaceState(null, '', '#/');
