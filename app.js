@@ -132,7 +132,15 @@ function freshStore() {
 
 function loadStore() {
   const parsed = safeRead(STORE_KEY);
-  return parsed && typeof parsed === 'object' ? { ...freshStore(), ...parsed } : freshStore();
+  const store = parsed && typeof parsed === 'object' ? { ...freshStore(), ...parsed } : freshStore();
+  // Older 2.1.0 builds counted endless sessions only in endlessPlays; fold them into plays once.
+  const tempo = store.quizStats && store.quizStats.tempo;
+  if (tempo && tempo.roundPlays === undefined) {
+    tempo.roundPlays = tempo.plays || 0;
+    tempo.plays = tempo.roundPlays + (tempo.endlessPlays || 0);
+    safeWrite(STORE_KEY, store);
+  }
+  return store;
 }
 
 function saveStore() {
@@ -537,7 +545,8 @@ function renderDomainCards() {
 
 function renderQuizCard(quiz, index) {
   const stat = store.quizStats[quiz.id];
-  const best = stat && stat.plays > 0 ? `Bestwert ${stat.best}/${quiz.roundSize}` : '';
+  const roundPlays = stat ? (stat.roundPlays ?? stat.plays ?? 0) : 0;
+  const best = stat && roundPlays > 0 ? `Bestwert ${stat.best}/${quiz.roundSize}` : '';
   const endlessBest = quiz.id === 'tempo' && stat && stat.endlessBest ? `<span class="best-chip">${icon('bolt')} Endlos-Bestwert ${stat.endlessBest}</span>` : '';
   const time = quiz.id === 'tempo' ? 'Zeit wählbar · Endlos' : quiz.timer ? `${quiz.timer} Sek. pro Frage` : `${quiz.minutes} Min`;
   return `
@@ -1849,12 +1858,15 @@ function finishQuiz() {
   else if (!quiz.isDaily && !isReview) newBest = previousBest < 0 || result.correct > previousBest;
   if (isEndless) {
     const stat = store.quizStats.tempo || { plays: 0, best: 0 };
+    if (stat.roundPlays === undefined) stat.roundPlays = stat.plays || 0;
+    stat.plays = (stat.plays || 0) + 1;
     stat.endlessPlays = (stat.endlessPlays || 0) + 1;
     stat.endlessBest = Math.max(stat.endlessBest || 0, result.correct);
     store.quizStats.tempo = stat;
   } else if (!quiz.isDaily && !isReview) {
     const stat = store.quizStats[quiz.id] || { plays: 0, best: 0 };
     stat.plays += 1;
+    stat.roundPlays = (stat.roundPlays ?? stat.plays - 1) + 1;
     stat.best = Math.max(stat.best || 0, result.correct);
     store.quizStats[quiz.id] = stat;
   }
@@ -2325,14 +2337,17 @@ function renderProgress() {
 
   const quizStatRows = QUIZZES.map((quiz) => {
     const stat = store.quizStats[quiz.id];
-    const plays = stat && stat.plays ? `${stat.plays}× gespielt` : stat && stat.endlessPlays ? `${stat.endlessPlays}× endlos` : 'noch nicht';
-    const bestText = stat && stat.plays ? `${stat.best}/${quiz.roundSize}` : '–';
-    const endlessText = quiz.id === 'tempo' && stat && stat.endlessBest ? ` · Endlos ${stat.endlessBest}` : '';
+    const roundPlays = stat ? (stat.roundPlays ?? stat.plays ?? 0) : 0;
+    const plays = stat && stat.plays ? `${stat.plays}× gespielt` : 'noch nicht';
+    const bestParts = [];
+    if (stat && roundPlays > 0) bestParts.push(`${stat.best}/${quiz.roundSize}`);
+    if (quiz.id === 'tempo' && stat && stat.endlessBest) bestParts.push(`Endlos ${stat.endlessBest}`);
+    const bestText = bestParts.length ? bestParts.join(' · ') : '–';
     return `
       <div class="quiz-stat-row">
         <span class="qs-name"><span class="qs-dot accent-${quiz.accent}"></span>${quiz.title}</span>
         <span class="qs-plays">${plays}</span>
-        <span class="qs-best">${bestText}${endlessText}</span>
+        <span class="qs-best">${bestText}</span>
       </div>`;
   }).join('');
 
