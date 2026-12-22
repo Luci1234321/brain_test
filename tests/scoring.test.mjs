@@ -10,7 +10,9 @@ import {
   rawToPercentile, getDailyMix, buildDailyQuiz, validateContent, quizResultMessage,
   prepareQuestion, buildQuizRound, buildReviewQuiz, pickWrongQuestions,
   applyQuestionResults, wrongCountByQuiz, topicAccuracy, longestStreak,
-  buildActivityCalendar, REVIEW_LIMIT
+  buildActivityCalendar, REVIEW_LIMIT, isAnswerCorrect, correctAnswerFor,
+  parseEstimate, drawPoolQuestion, difficultyTargets, weekReview, periodSummary,
+  questionInsights, difficultyAccuracy, DIFFICULTY_LABELS
 } from '../scoring.js';
 
 /** Small deterministic RNG for reproducible shuffles in tests. */
@@ -28,7 +30,7 @@ test('content is complete and consistent', () => {
   assert.equal(QUIZZES.length, 10);
   assert.equal(IQ_ITEMS.reduce((s, it) => s + it.options.filter((o) => o.correct).length, 0), 81);
   const total = QUIZZES.reduce((sum, quiz) => sum + quiz.questions.length, 0);
-  assert.ok(total >= 170, `expected a large pool, found ${total}`);
+  assert.ok(total >= 200, `expected a large pool, found ${total}`);
   assert.equal(Object.keys(QUESTION_BY_ID).length, total);
   for (const quiz of QUIZZES) {
     assert.ok(quiz.questions.length >= 14, `${quiz.id}: pool too small`);
@@ -38,14 +40,28 @@ test('content is complete and consistent', () => {
   assert.equal(QUIZ_BY_ID.allgemein.roundSize, 8);
 });
 
-test('every quiz question has four distinct options, a valid answer and a substantial explanation', () => {
+test('every quiz question has a valid shape, answer and a substantial explanation', () => {
   for (const quiz of QUIZZES) {
     for (const q of quiz.questions) {
-      assert.equal(q.options.length, 4, `${quiz.id}: ${q.q}`);
-      assert.equal(new Set(q.options).size, 4, `${quiz.id}: ${q.q}`);
-      assert.ok(Number.isInteger(q.answer) && q.answer >= 0 && q.answer < 4, `${quiz.id}: ${q.q}`);
+      const type = q.type || 'choice';
       assert.ok(q.explain.length > 30, `${quiz.id}: ${q.q}`);
       assert.ok(q.id && q.quizId === quiz.id, `${quiz.id}: ${q.q}`);
+      assert.ok([1, 2, 3].includes(q.difficulty), `${quiz.id}: ${q.q}`);
+      if (type === 'estimate') {
+        assert.ok(Number.isFinite(q.answer) && (q.tolerance > 0 || q.toleranceAbs > 0), `${quiz.id}: ${q.q}`);
+      } else if (type === 'match') {
+        assert.ok(Array.isArray(q.pairs) && q.pairs.length >= 3, `${quiz.id}: ${q.q}`);
+        assert.equal(new Set(q.pairs.map((pair) => pair.left)).size, q.pairs.length, `${quiz.id}: ${q.q}`);
+        assert.equal(new Set(q.pairs.map((pair) => pair.right)).size, q.pairs.length, `${quiz.id}: ${q.q}`);
+      } else if (type === 'truefalse') {
+        assert.deepEqual(q.options, ['Wahr', 'Falsch'], `${quiz.id}: ${q.q}`);
+        assert.ok(q.answer === 0 || q.answer === 1, `${quiz.id}: ${q.q}`);
+      } else {
+        assert.equal(q.options.length, 4, `${quiz.id}: ${q.q}`);
+        assert.equal(new Set(q.options).size, 4, `${quiz.id}: ${q.q}`);
+        assert.ok(Number.isInteger(q.answer) && q.answer >= 0 && q.answer < 4, `${quiz.id}: ${q.q}`);
+        if (type === 'cloze') assert.ok(q.q.includes('___'), `${quiz.id}: ${q.q}`);
+      }
     }
   }
 });
@@ -53,9 +69,14 @@ test('every quiz question has four distinct options, a valid answer and a substa
 test('quiz scoring counts correct answers on a prepared round', () => {
   const round = buildQuizRound(QUIZ_BY_ID.allgemein, seeded(7));
   assert.equal(round.questions.length, 8);
-  const allCorrect = round.questions.map((q) => q.answer);
+  const allCorrect = round.questions.map((q) => correctAnswerFor(q));
   assert.deepEqual(scoreQuiz(round, allCorrect), { correct: 8, total: 8, pct: 100 });
-  const allWrong = round.questions.map((q) => (q.answer + 1) % 4);
+  const wrongFor = (q) => {
+    if (q.type === 'estimate') return q.answer * 10 + 1;
+    if (q.type === 'match') { const c = correctAnswerFor(q); return c.map((value) => (value + 1) % c.length); }
+    return (q.answer + 1) % 4;
+  };
+  const allWrong = round.questions.map(wrongFor);
   assert.deepEqual(scoreQuiz(round, allWrong), { correct: 0, total: 8, pct: 0 });
   assert.equal(quizResultMessage(100).title, 'Perfekte Runde!');
 });
@@ -88,6 +109,7 @@ test('buildQuizRound draws random rounds from the pool', () => {
   assert.equal(tempoRound.questions.length, 10);
   for (const prepared of [...roundA.questions, ...tempoRound.questions]) {
     const pool = QUESTION_BY_ID[prepared.id];
+    if ((prepared.type || 'choice') === 'estimate' || prepared.type === 'match') continue;
     assert.equal(prepared.options[prepared.answer], pool.options[pool.answer]);
   }
 });
@@ -149,6 +171,135 @@ test('longest streak and activity calendar are computed correctly', () => {
   assert.ok(days.some((day) => day.future));
   assert.ok(days.filter((day) => day.future).every((day) => day.key > '2026-12-21' && !day.active));
   assert.equal(days.filter((day) => day.active).length, 3);
+});
+
+test('new question types are prepared and scored correctly', () => {
+  const pool = QUIZZES.flatMap((quiz) => quiz.questions);
+  const tf = pool.find((q) => q.type === 'truefalse');
+  const cloze = pool.find((q) => q.type === 'cloze');
+  const est = pool.find((q) => q.type === 'estimate');
+  const match = pool.find((q) => q.type === 'match');
+  assert.ok(tf && cloze && est && match);
+
+  const preparedTf = prepareQuestion(tf, seeded(1));
+  assert.deepEqual(preparedTf.options, ['Wahr', 'Falsch']);
+  assert.equal(isAnswerCorrect(preparedTf, tf.answer), true);
+  assert.equal(isAnswerCorrect(preparedTf, 1 - tf.answer), false);
+
+  const preparedCloze = prepareQuestion(cloze, seeded(2));
+  assert.equal(isAnswerCorrect(preparedCloze, preparedCloze.answer), true);
+  assert.equal(isAnswerCorrect(preparedCloze, (preparedCloze.answer + 1) % 4), false);
+
+  const preparedEst = prepareQuestion(est, seeded(3));
+  assert.equal(isAnswerCorrect(preparedEst, est.answer), true);
+  assert.equal(isAnswerCorrect(preparedEst, String(est.answer)), true);
+  assert.equal(isAnswerCorrect(preparedEst, est.answer * (1 + est.tolerance * 0.9)), true);
+  assert.equal(isAnswerCorrect(preparedEst, est.answer * (1 + est.tolerance * 1.5 + 0.01)), false);
+  assert.equal(isAnswerCorrect(preparedEst, 'keine Zahl'), false);
+  assert.equal(isAnswerCorrect(preparedEst, null), false);
+  assert.equal(parseEstimate('1.234,5'), 1234.5);
+  assert.equal(parseEstimate('3.900.000'), 3900000);
+  assert.ok(Number.isNaN(parseEstimate('')));
+
+  let shuffledMatch = false;
+  for (let seed = 1; seed <= 20; seed += 1) {
+    const prepared = prepareQuestion(match, seeded(seed));
+    const correct = correctAnswerFor(prepared);
+    assert.equal(isAnswerCorrect(prepared, correct), true);
+    assert.equal(isAnswerCorrect(prepared, correct.map((value) => (value + 1) % correct.length)), false);
+    assert.equal(isAnswerCorrect(prepared, null), false);
+    assert.deepEqual([...prepared.options].sort(), match.pairs.map((pair) => pair.right).sort());
+    if (prepared.rightOrder.join() !== match.pairs.map((_, i) => i).join()) shuffledMatch = true;
+  }
+  assert.ok(shuffledMatch, 'match options should be shuffled at least sometimes');
+});
+
+test('rounds balance easy, medium and hard questions', () => {
+  assert.deepEqual(difficultyTargets(8), { 1: 3, 2: 3, 3: 2 });
+  assert.deepEqual(difficultyTargets(10), { 1: 4, 2: 3, 3: 3 });
+  for (const quiz of QUIZZES) {
+    const targets = difficultyTargets(quiz.roundSize);
+    for (let seed = 1; seed <= 8; seed += 1) {
+      const round = buildQuizRound(quiz, seeded(seed));
+      assert.equal(round.questions.length, quiz.roundSize);
+      for (const level of [1, 2, 3]) {
+        const count = round.questions.filter((q) => q.difficulty === level).length;
+        assert.equal(count, targets[level], `${quiz.id} seed ${seed}: level ${level}`);
+      }
+      assert.equal(new Set(round.questions.map((q) => q.id)).size, quiz.roundSize);
+      for (const prepared of round.questions) {
+        const source = QUESTION_BY_ID[prepared.id];
+        if ((prepared.type || 'choice') === 'estimate' || prepared.type === 'match') continue;
+        assert.equal(prepared.options[prepared.answer], source.options[source.answer]);
+      }
+    }
+  }
+});
+
+test('endless mode draws fresh questions without repeats', () => {
+  const quiz = QUIZ_BY_ID.tempo;
+  const seen = [];
+  for (let i = 0; i < quiz.questions.length; i += 1) {
+    const next = drawPoolQuestion(quiz, seen, seeded(i + 1));
+    assert.ok(next.id && !seen.includes(next.id), 'question repeated too early');
+    seen.push(next.id);
+  }
+  assert.equal(seen.length, quiz.questions.length);
+  const wrapped = drawPoolQuestion(quiz, seen, seeded(99));
+  assert.ok(seen.includes(wrapped.id));
+});
+
+test('week review, question insights and difficulty accuracy summarize history', () => {
+  const at = (day, hour = 10) => new Date(2026, 11, day, hour).toISOString();
+  const history = [
+    { date: at(1), correct: 3, total: 8, pct: 38 },
+    { date: at(10), correct: 4, total: 8, pct: 50 },
+    { date: at(16), correct: 6, total: 8, pct: 75 },
+    { date: at(20), correct: 8, total: 10, pct: 80 },
+    { date: at(22), correct: 6, total: 8, pct: 75 }
+  ];
+  const week = weekReview(history, '2026-12-22');
+  assert.equal(week.current.rounds, 3);
+  assert.equal(week.current.correct, 20);
+  assert.equal(week.current.pct, 77);
+  assert.equal(week.current.days, 3);
+  assert.equal(week.previous.rounds, 1);
+  assert.equal(week.previous.pct, 50);
+  assert.equal(week.previous.days, 1);
+  assert.equal(week.delta.rounds, 2);
+  assert.equal(week.delta.pct, 27);
+  assert.equal(week.delta.correct, 16);
+  assert.equal(week.delta.days, 2);
+  assert.equal(periodSummary(history, '2026-12-01', '2026-12-08').rounds, 1);
+  const empty = weekReview([], '2026-12-22');
+  assert.equal(empty.current.pct, null);
+  assert.equal(empty.delta.pct, null);
+
+  const stats = applyQuestionResults({}, [
+    { id: 'allgemein-01', correct: true }, { id: 'allgemein-01', correct: true },
+    { id: 'allgemein-02', correct: false }, { id: 'allgemein-02', correct: false },
+    { id: 'welt-01', correct: true }, { id: 'welt-01', correct: false }
+  ], '2026-12-22T10:00:00.000Z');
+  const insights = questionInsights(stats);
+  assert.deepEqual(insights.strong.map((row) => row.id), ['allgemein-01']);
+  assert.deepEqual(insights.shaky.map((row) => row.id), ['allgemein-02', 'welt-01']);
+  assert.equal(insights.strong[0].pct, 100);
+  assert.equal(insights.shaky[0].pct, 0);
+  const weltOnly = questionInsights(stats, { quizId: 'welt' });
+  assert.deepEqual(weltOnly.strong, []);
+  assert.deepEqual(weltOnly.shaky.map((row) => row.id), ['welt-01']);
+
+  const diff = difficultyAccuracy(stats);
+  assert.equal(diff[1].attempts + diff[2].attempts + diff[3].attempts, 6);
+  assert.equal(diff[1].label, DIFFICULTY_LABELS[1]);
+  assert.equal(DIFFICULTY_LABELS[1], 'Leicht');
+  assert.equal(DIFFICULTY_LABELS[2], 'Mittel');
+  assert.equal(DIFFICULTY_LABELS[3], 'Schwer');
+  const level = QUESTION_BY_ID['allgemein-01'].difficulty;
+  assert.equal(level, QUESTION_BY_ID['allgemein-02'].difficulty);
+  assert.equal(diff[level].attempts, 4);
+  assert.equal(diff[level].correct, 2);
+  assert.equal(diff[level].pct, 50);
 });
 
 test('item scoring applies +1 for correct and -1 for wrong picks', () => {
@@ -260,7 +411,7 @@ test('version files and service worker precache match this release', () => {
   assert.equal(pkg.version, versionJson.version);
   assert.ok(versionSource.includes(`'${pkg.version}'`), 'version.js must match package.json');
   const sw = fs.readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
-  for (const file of ['./quiz-core.js', './quiz-extra.js', './version.js', './data.js', './scoring.js']) {
+  for (const file of ['./quiz-core.js', './quiz-extra.js', './quiz-mixed.js', './quiz-difficulty.js', './version.js', './data.js', './scoring.js']) {
     assert.ok(sw.includes(`'${file}'`), `${file} missing from service worker precache`);
   }
   assert.ok(/const CACHE_NAME = 'kopfraum-v[3-9]'/.test(sw), 'service worker cache name must be bumped');

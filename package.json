@@ -1,6 +1,6 @@
 {
   "name": "kopfraum",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "Kopfraum – Quizzes für zwischendurch und ein studienbasierter IQ-Test als installierbare Web-App.",
   "type": "module",

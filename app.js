@@ -7,6 +7,8 @@ import {
   evaluateIq, scoreQuiz, quizResultMessage, buildDailyQuiz, buildQuizRound, buildReviewQuiz,
   pickWrongQuestions, applyQuestionResults, wrongCountByQuiz, topicAccuracy,
   longestStreak, buildActivityCalendar, REVIEW_LIMIT,
+  isAnswerCorrect, parseEstimate, drawPoolQuestion,
+  weekReview, questionInsights, difficultyAccuracy, DIFFICULTY_LABELS,
   dateKey, addDaysKey, formatDecimal, clamp, shuffle
 } from './scoring.js';
 import { APP_VERSION, APP_STAND } from './version.js';
@@ -123,7 +125,8 @@ function freshStore() {
     iqHistory: [],
     lastIqResult: null,
     lastQuizResult: null,
-    activityDates: []
+    activityDates: [],
+    tempoSettings: { seconds: 15, mode: 'round' }
   };
 }
 
@@ -181,7 +184,8 @@ const state = {
   quiz: null,
   quizTimerHandle: null,
   installPrompt: null,
-  lastNumberFrame: null
+  lastNumberFrame: null,
+  progressFilter: 'all'
 };
 
 function recordActivity(date = new Date()) {
@@ -534,7 +538,8 @@ function renderDomainCards() {
 function renderQuizCard(quiz, index) {
   const stat = store.quizStats[quiz.id];
   const best = stat && stat.plays > 0 ? `Bestwert ${stat.best}/${quiz.roundSize}` : '';
-  const time = quiz.timer ? `${quiz.timer} Sek. pro Frage` : `${quiz.minutes} Min`;
+  const endlessBest = quiz.id === 'tempo' && stat && stat.endlessBest ? `<span class="best-chip">${icon('bolt')} Endlos-Bestwert ${stat.endlessBest}</span>` : '';
+  const time = quiz.id === 'tempo' ? 'Zeit wählbar · Endlos' : quiz.timer ? `${quiz.timer} Sek. pro Frage` : `${quiz.minutes} Min`;
   return `
     <a class="quiz-card accent-${quiz.accent}" href="#/quiz/${quiz.id}">
       <div class="quiz-card-top"><span class="quiz-icon">${icon(quiz.icon)}</span><span class="quiz-index">${String(index + 1).padStart(2, '0')}</span></div>
@@ -543,7 +548,7 @@ function renderQuizCard(quiz, index) {
         <h3>${quiz.title}</h3>
         <p>${quiz.description}</p>
       </div>
-      <div class="quiz-meta"><span>${icon('grid')} ${quiz.roundSize} von ${quiz.questions.length} Fragen</span><span>${icon('clock')} ${time}</span>${best ? `<span class="best-chip">${icon('trophy')} ${best}</span>` : ''}</div>
+      <div class="quiz-meta"><span>${icon('grid')} ${quiz.id === 'tempo' ? `${quiz.roundSize} Fragen oder endlos` : `${quiz.roundSize} von ${quiz.questions.length} Fragen`}</span><span>${icon('clock')} ${time}</span>${best ? `<span class="best-chip">${icon('trophy')} ${best}</span>` : ''}${endlessBest}</div>
       <div class="quiz-go"><span>${stat && stat.plays > 0 ? 'Nochmal spielen' : 'Loslegen'}</span>${icon('arrowRight')}</div>
     </a>`;
 }
@@ -1592,7 +1597,48 @@ function renderIqResult() {
 /* Quiz play – runtime & rendering                                     */
 /* ------------------------------------------------------------------ */
 
+function formatNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toLocaleString('de-DE') : '';
+}
+
+function formatAnswer(question, given) {
+  const type = question.type || 'choice';
+  if (given === null || given === undefined) return 'Keine Antwort';
+  if (type === 'estimate') {
+    const value = parseEstimate(given);
+    return Number.isFinite(value) ? `${formatNumber(value)}${question.unit ? ` ${question.unit}` : ''}` : 'Keine Antwort';
+  }
+  if (type === 'match') {
+    if (!Array.isArray(given)) return 'Keine Antwort';
+    const order = question.rightOrder || question.pairs.map((_, index) => index);
+    return question.pairs.map((pair, leftIndex) => {
+      const position = given[leftIndex];
+      const originalRight = Number.isInteger(position) ? order[position] : undefined;
+      return `${pair.left} → ${originalRight !== undefined ? question.pairs[originalRight].right : '–'}`;
+    }).join(' · ');
+  }
+  return question.options && question.options[given] !== undefined ? question.options[given] : 'Keine Antwort';
+}
+
+function correctAnswerText(question) {
+  const type = question.type || 'choice';
+  if (type === 'estimate') return formatAnswer(question, question.answer);
+  if (type === 'match') return question.pairs.map((pair) => `${pair.left} → ${pair.right}`).join(' · ');
+  return question.options[question.answer];
+}
+
 function startQuizPlay(quizId) {
+  if (quizId === 'tempo') {
+    const prefs = store.tempoSettings || {};
+    state.quiz = {
+      setup: true,
+      quizId: 'tempo',
+      seconds: [10, 15, 20].includes(prefs.seconds) ? prefs.seconds : 15,
+      mode: prefs.mode === 'endless' ? 'endless' : 'round'
+    };
+    return;
+  }
   let quiz;
   if (quizId === 'daily') quiz = buildDailyQuiz(dateKey());
   else if (quizId === 'review') {
@@ -1619,13 +1665,40 @@ function startQuizPlay(quizId) {
     answers: new Array(quiz.questions.length).fill(null),
     locked: false,
     selected: null,
-    deadline: 0
+    deadline: 0,
+    matchPick: null,
+    matchLeft: 0
   };
+}
+
+function startTempoQuiz() {
+  const setup = state.quiz;
+  if (!setup || !setup.setup || setup.quizId !== 'tempo') return;
+  const base = QUIZ_BY_ID.tempo;
+  const seconds = [10, 15, 20].includes(setup.seconds) ? setup.seconds : 15;
+  const mode = setup.mode === 'endless' ? 'endless' : 'round';
+  store.tempoSettings = { seconds, mode };
+  saveStore();
+  const quiz = mode === 'endless'
+    ? { ...base, timer: seconds, isEndless: true, questions: [drawPoolQuestion(base, [])] }
+    : { ...buildQuizRound(base), timer: seconds };
+  state.quiz = {
+    quiz,
+    index: 0,
+    answers: new Array(quiz.questions.length).fill(null),
+    locked: false,
+    selected: null,
+    deadline: 0,
+    matchPick: null,
+    matchLeft: 0
+  };
+  paint();
+  window.scrollTo(0, 0);
 }
 
 function startQuizTimer() {
   const qz = state.quiz;
-  if (!qz || qz.locked || !qz.quiz.timer) return;
+  if (!qz || qz.setup || qz.locked || !qz.quiz.timer) return;
   if (!qz.deadline) qz.deadline = Date.now() + qz.quiz.timer * 1000;
   const totalMs = qz.quiz.timer * 1000;
   const tick = () => {
@@ -1646,20 +1719,77 @@ function startQuizTimer() {
   state.quizTimerHandle = setInterval(tick, 100);
 }
 
-function selectQuizAnswer(optionIndex) {
+function commitQuizAnswer(value) {
   const qz = state.quiz;
-  if (!qz || qz.locked) return;
-  if (!Number.isInteger(optionIndex) || optionIndex < 0 || optionIndex >= 4) return;
+  if (!qz || qz.setup || qz.locked) return;
   if (state.quizTimerHandle) { clearInterval(state.quizTimerHandle); state.quizTimerHandle = null; }
   qz.locked = true;
-  qz.selected = optionIndex;
-  qz.answers[qz.index] = optionIndex;
+  qz.selected = value;
+  qz.answers[qz.index] = value;
+  qz.matchLeft = 0;
   paint();
+}
+
+function selectQuizAnswer(optionIndex) {
+  const qz = state.quiz;
+  if (!qz || qz.setup || qz.locked) return;
+  const question = qz.quiz.questions[qz.index];
+  const type = question.type || 'choice';
+  if (!['choice', 'cloze', 'truefalse'].includes(type)) return;
+  if (!Number.isInteger(optionIndex) || optionIndex < 0 || optionIndex >= question.options.length) return;
+  commitQuizAnswer(optionIndex);
+}
+
+function submitEstimateAnswer() {
+  const qz = state.quiz;
+  if (!qz || qz.setup || qz.locked) return;
+  const input = document.getElementById('estimate-input');
+  const value = parseEstimate(input ? input.value : '');
+  if (!Number.isFinite(value)) {
+    toast('Bitte gib eine Zahl ein.');
+    if (input) input.focus();
+    return;
+  }
+  commitQuizAnswer(value);
+}
+
+function selectMatchLeft(leftIndex) {
+  const qz = state.quiz;
+  if (!qz || qz.setup || qz.locked) return;
+  const question = qz.quiz.questions[qz.index];
+  if ((question.type || 'choice') !== 'match') return;
+  if (!Number.isInteger(leftIndex) || leftIndex < 0 || leftIndex >= question.pairs.length) return;
+  qz.matchLeft = leftIndex;
+  paint();
+}
+
+function assignMatchRight(rightPos) {
+  const qz = state.quiz;
+  if (!qz || qz.setup || qz.locked) return;
+  const question = qz.quiz.questions[qz.index];
+  if ((question.type || 'choice') !== 'match') return;
+  if (!Number.isInteger(rightPos) || rightPos < 0 || rightPos >= question.pairs.length) return;
+  if (!Array.isArray(qz.matchPick)) qz.matchPick = new Array(question.pairs.length).fill(null);
+  for (let i = 0; i < qz.matchPick.length; i += 1) if (qz.matchPick[i] === rightPos) qz.matchPick[i] = null;
+  const left = Number.isInteger(qz.matchLeft) && qz.matchLeft >= 0 ? qz.matchLeft : 0;
+  qz.matchPick[left] = rightPos;
+  const nextEmpty = qz.matchPick.findIndex((value) => value === null);
+  qz.matchLeft = nextEmpty === -1 ? left : nextEmpty;
+  paint();
+}
+
+function submitMatchAnswer() {
+  const qz = state.quiz;
+  if (!qz || qz.setup || qz.locked) return;
+  const question = qz.quiz.questions[qz.index];
+  if ((question.type || 'choice') !== 'match') return;
+  if (!Array.isArray(qz.matchPick) || qz.matchPick.some((value) => value === null)) return;
+  commitQuizAnswer([...qz.matchPick]);
 }
 
 function lockQuizTimeout() {
   const qz = state.quiz;
-  if (!qz || qz.locked) return;
+  if (!qz || qz.setup || qz.locked) return;
   qz.locked = true;
   qz.selected = null;
   qz.answers[qz.index] = null;
@@ -1669,7 +1799,27 @@ function lockQuizTimeout() {
 function nextQuizQuestion() {
   const qz = state.quiz;
   if (!qz || !qz.locked) return;
-  if (qz.index >= qz.quiz.questions.length - 1) {
+  const quiz = qz.quiz;
+  if (quiz.isEndless) {
+    const current = quiz.questions[qz.index];
+    if (!isAnswerCorrect(current, qz.answers[qz.index])) {
+      finishQuiz();
+      return;
+    }
+    const next = drawPoolQuestion(QUIZ_BY_ID.tempo, quiz.questions.map((question) => question.id));
+    quiz.questions.push(next);
+    qz.answers.push(null);
+    qz.index += 1;
+    qz.locked = false;
+    qz.selected = null;
+    qz.deadline = 0;
+    qz.matchPick = null;
+    qz.matchLeft = 0;
+    paint();
+    window.scrollTo(0, 0);
+    return;
+  }
+  if (qz.index >= quiz.questions.length - 1) {
     finishQuiz();
     return;
   }
@@ -1677,21 +1827,32 @@ function nextQuizQuestion() {
   qz.locked = false;
   qz.selected = null;
   qz.deadline = 0;
+  qz.matchPick = null;
+  qz.matchLeft = 0;
   paint();
   window.scrollTo(0, 0);
 }
 
 function finishQuiz() {
   const qz = state.quiz;
-  if (!qz) return;
+  if (!qz || qz.setup) return;
   if (state.quizTimerHandle) { clearInterval(state.quizTimerHandle); state.quizTimerHandle = null; }
   const quiz = qz.quiz;
   const result = scoreQuiz(quiz, qz.answers);
   const now = new Date();
   const isReview = !!quiz.isReview;
+  const isEndless = !!quiz.isEndless;
   const previousBest = store.quizStats[quiz.id]?.best ?? -1;
-  const newBest = !quiz.isDaily && !isReview && (previousBest < 0 || result.correct > previousBest);
-  if (!quiz.isDaily && !isReview) {
+  const previousEndlessBest = store.quizStats.tempo?.endlessBest ?? -1;
+  let newBest = false;
+  if (isEndless) newBest = previousEndlessBest < 0 || result.correct > previousEndlessBest;
+  else if (!quiz.isDaily && !isReview) newBest = previousBest < 0 || result.correct > previousBest;
+  if (isEndless) {
+    const stat = store.quizStats.tempo || { plays: 0, best: 0 };
+    stat.endlessPlays = (stat.endlessPlays || 0) + 1;
+    stat.endlessBest = Math.max(stat.endlessBest || 0, result.correct);
+    store.quizStats.tempo = stat;
+  } else if (!quiz.isDaily && !isReview) {
     const stat = store.quizStats[quiz.id] || { plays: 0, best: 0 };
     stat.plays += 1;
     stat.best = Math.max(stat.best || 0, result.correct);
@@ -1700,13 +1861,17 @@ function finishQuiz() {
   const iso = now.toISOString();
   store.questionStats = applyQuestionResults(
     store.questionStats,
-    quiz.questions.map((question, index) => ({ id: question.id, correct: qz.answers[index] === question.answer })),
+    quiz.questions.map((question, index) => ({ id: question.id, correct: isAnswerCorrect(question, qz.answers[index]) })),
     iso
   );
   store.quizHistory.push({
-    quizId: quiz.id, title: quiz.title, date: iso,
-    correct: result.correct, total: result.total, pct: result.pct,
-    mode: quiz.isDaily ? 'daily' : isReview ? 'review' : 'round'
+    quizId: quiz.id,
+    title: isEndless ? `${quiz.title} · Endlos` : quiz.title,
+    date: iso,
+    correct: result.correct,
+    total: result.total,
+    pct: result.pct,
+    mode: quiz.isDaily ? 'daily' : isReview ? 'review' : isEndless ? 'endless' : 'round'
   });
   store.quizHistory = store.quizHistory.slice(-60);
   store.lastQuizResult = {
@@ -1723,14 +1888,9 @@ function finishQuiz() {
     newBest,
     isDaily: !!quiz.isDaily,
     isReview,
-    snapshot: quiz.questions.map((question) => ({
-      id: question.id,
-      theme: question.theme || null,
-      q: question.q,
-      options: question.options,
-      answer: question.answer,
-      explain: question.explain
-    }))
+    isEndless,
+    streak: isEndless ? result.correct : null,
+    snapshot: quiz.questions.map((question) => ({ ...question, theme: question.theme || null }))
   };
   recordActivity(now);
   saveStore();
@@ -1739,33 +1899,87 @@ function finishQuiz() {
 }
 
 function quitQuiz() {
+  const qz = state.quiz;
+  const run = () => {
+    if (state.quizTimerHandle) { clearInterval(state.quizTimerHandle); state.quizTimerHandle = null; }
+    state.quiz = null;
+    navigate('#/quizze');
+  };
+  if (qz && qz.setup) { run(); return; }
   openConfirm({
     title: 'Quiz beenden?',
     text: 'Dein aktueller Fortschritt in dieser Runde geht verloren. Gespeicherte Bestwerte bleiben erhalten.',
     confirmLabel: 'Quiz beenden',
     cancelLabel: 'Weiterspielen',
     tone: 'danger',
-    onConfirm: () => {
-      if (state.quizTimerHandle) { clearInterval(state.quizTimerHandle); state.quizTimerHandle = null; }
-      state.quiz = null;
-      navigate('#/quizze');
-    }
+    onConfirm: run
   });
+}
+
+function renderTempoSetup() {
+  const qz = state.quiz;
+  const seconds = qz.seconds;
+  const mode = qz.mode;
+  const stat = store.quizStats.tempo;
+  const best = stat?.best || 0;
+  const endlessBest = stat?.endlessBest || 0;
+  const timeButtons = [10, 15, 20].map((value) => `<button class="setup-chip ${value === seconds ? 'is-active' : ''}" type="button" data-action="tempo-time" data-seconds="${value}" aria-pressed="${value === seconds}">${value} Sek.</button>`).join('');
+  const modeButtons = `
+    <button class="setup-mode ${mode === 'round' ? 'is-active' : ''}" type="button" data-action="tempo-mode" data-mode="round" aria-pressed="${mode === 'round'}">
+      <span class="setup-mode-icon">${icon('grid')}</span>
+      <strong>10 Fragen</strong>
+      <span>${best ? `Bestwert ${best}/10` : 'Feste Runde'}</span>
+    </button>
+    <button class="setup-mode ${mode === 'endless' ? 'is-active' : ''}" type="button" data-action="tempo-mode" data-mode="endless" aria-pressed="${mode === 'endless'}">
+      <span class="setup-mode-icon">${icon('bolt')}</span>
+      <strong>Endlos</strong>
+      <span>${endlessBest ? `Bestwert ${endlessBest} in Folge` : 'Bis zur ersten falschen Antwort'}</span>
+    </button>`;
+  return `
+    <div class="focus-shell quiz-shell">
+      <div class="focus-top">
+        <button class="icon-btn" type="button" data-action="quiz-quit" aria-label="Quiz beenden">${icon('x')}</button>
+        <div class="focus-progress">
+          <div class="fp-labels"><span>Kopfsprint</span><span>Einstellungen</span></div>
+          <div class="fp-track"><div class="fp-fill" style="width:0%"></div></div>
+        </div>
+        <div class="timer-pill is-soft">${icon('bolt')} <span>Kopfrechnen</span></div>
+      </div>
+      <div class="quiz-stage">
+        <div class="quiz-card-focus setup-card fade-in">
+          <div class="quiz-question-meta"><span class="quiz-kicker">Kopfsprint</span><span class="quiz-qcount">Zeit & Modus</span></div>
+          <h1 class="quiz-qtext">Wie viel Zeit pro Frage?</h1>
+          <div class="setup-block">
+            <span class="setup-label">Zeit pro Frage</span>
+            <div class="setup-chips" role="group" aria-label="Zeit pro Frage">${timeButtons}</div>
+          </div>
+          <div class="setup-block">
+            <span class="setup-label">Modus</span>
+            <div class="setup-modes" role="group" aria-label="Modus">${modeButtons}</div>
+          </div>
+          <button class="btn btn-primary btn-lg btn-block" type="button" data-action="tempo-start">${icon('play')} Los geht’s ${icon('arrowRight')}</button>
+          <p class="quiz-hint">${icon('info')} ${mode === 'endless' ? 'Endlos: Jede richtige Antwort bringt die nächste Frage. Eine falsche oder abgelaufene Frage beendet die Serie.' : 'Zehn Kopfrechen-Fragen, jede mit eigener Zeit. Antworten erscheinen sofort.'}</p>
+        </div>
+      </div>
+      <p class="focus-foot">Kopfsprint · Zeit wählbar · Endlos möglich</p>
+    </div>`;
 }
 
 function renderQuizPlay() {
   const qz = state.quiz;
   if (!qz) return '';
+  if (qz.setup) return renderTempoSetup();
   const { quiz, index, locked, selected } = qz;
   const question = quiz.questions[index];
+  const type = question.type || 'choice';
   const total = quiz.questions.length;
-  const isCorrect = locked && selected === question.answer;
+  const isCorrect = locked && isAnswerCorrect(question, selected);
   const timedOut = locked && selected === null;
-  const progress = (index / total) * 100;
+  const progress = quiz.isEndless ? 100 : (index / total) * 100;
   const initialRemaining = quiz.timer ? (qz.deadline ? Math.max(0, Math.ceil((qz.deadline - Date.now()) / 1000)) : quiz.timer) : 0;
   const initialPct = quiz.timer && qz.deadline ? Math.max(0, ((qz.deadline - Date.now()) / (quiz.timer * 1000)) * 100) : 100;
 
-  const optionsHtml = question.options.map((option, i) => {
+  const optionsHtml = ['choice', 'cloze', 'truefalse'].includes(type) ? question.options.map((option, i) => {
     const letter = String.fromCharCode(65 + i);
     let cls = '';
     if (locked) {
@@ -1776,33 +1990,84 @@ function renderQuizPlay() {
     const mark = locked ? (i === question.answer ? `<span class="qo-mark">${icon('check')}</span>` : i === selected ? `<span class="qo-mark">${icon('x')}</span>` : '') : '';
     return `
       <button class="quiz-option ${cls}" type="button" data-action="quiz-select" data-index="${i}" ${locked ? 'disabled' : ''}>
-        <span class="qo-letter">${letter}</span>
+        ${type === 'truefalse' ? '' : `<span class="qo-letter">${letter}</span>`}
         <span class="qo-text">${option}</span>
         ${mark}
       </button>`;
-  }).join('');
+  }).join('') : '';
 
+  let answerArea = '';
+  if (type === 'estimate') {
+    answerArea = `
+      <div class="estimate-box ${locked ? (isCorrect ? 'is-correct' : 'is-wrong') : ''}">
+        <form class="estimate-input-row" id="estimate-form" novalidate>
+          <input class="estimate-input" id="estimate-input" type="text" inputmode="decimal" autocomplete="off" placeholder="Deine Schätzung" value="${locked && selected !== null ? formatNumber(selected) : ''}" ${locked ? 'disabled' : ''} aria-label="Deine Schätzung">
+          ${question.unit ? `<span class="estimate-unit">${question.unit}</span>` : ''}
+          ${locked ? '' : `<button class="btn btn-primary btn-lg estimate-btn" type="submit">${icon('check')} Prüfen</button>`}
+        </form>
+        ${locked ? '' : '<p class="estimate-hint">Zahl eingeben und mit Enter oder „Prüfen“ bestätigen. Eine ungefähre Schätzung reicht.</p>'}
+      </div>`;
+  } else if (type === 'match') {
+    const pairs = question.pairs;
+    const order = question.rightOrder || pairs.map((_, i) => i);
+    const pick = Array.isArray(qz.matchPick) ? qz.matchPick : new Array(pairs.length).fill(null);
+    const leftHtml = pairs.map((pair, leftIndex) => {
+      let cls = '';
+      let mark = '';
+      if (locked) {
+        const ok = order[pick[leftIndex]] === leftIndex;
+        cls = ok ? 'is-correct' : 'is-wrong';
+        mark = `<span class="match-mark">${icon(ok ? 'check' : 'x')}</span>`;
+      } else if (qz.matchLeft === leftIndex) cls = 'is-active';
+      const assigned = Number.isInteger(pick[leftIndex]) ? question.options[pick[leftIndex]] : '';
+      return `<button class="match-left ${cls}" type="button" data-action="match-left" data-index="${leftIndex}" ${locked ? 'disabled' : ''}>
+          <span class="match-term">${pair.left}</span>
+          <span class="match-slot">${assigned || 'Rechts zuordnen'}</span>${mark}</button>`;
+    }).join('');
+    const rightHtml = order.map((originalRight, rightPos) => {
+      const owner = pick.indexOf(rightPos);
+      let cls = owner !== -1 ? 'is-used' : '';
+      if (locked) cls = owner !== -1 ? (order[rightPos] === owner ? 'is-correct' : 'is-wrong') : 'is-muted';
+      return `<button class="match-right ${cls}" type="button" data-action="match-right" data-index="${rightPos}" ${locked ? 'disabled' : ''}>${pairs[originalRight].right}</button>`;
+    }).join('');
+    const allPicked = pick.length > 0 && pick.every((value) => value !== null);
+    answerArea = `
+      <div class="match-board">
+        <div class="match-col" role="group" aria-label="Begriffe">${leftHtml}</div>
+        <div class="match-col" role="group" aria-label="Zuordnungen">${rightHtml}</div>
+      </div>
+      ${locked ? '' : `<button class="btn btn-primary btn-lg btn-block match-check" type="button" data-action="quiz-check-match" ${allPicked ? '' : 'disabled'}>${icon('check')} Prüfen</button>
+      <p class="estimate-hint">Tippe links einen Begriff an und ordne ihn rechts zu. „Prüfen“ wertet die ganze Zuordnung.</p>`}`;
+  } else {
+    answerArea = `<div class="quiz-options ${type === 'truefalse' ? 'is-truefalse' : ''}" role="group" aria-label="Antwortmöglichkeiten">${optionsHtml}</div>`;
+  }
+
+  const questionText = type === 'cloze'
+    ? question.q.replace('___', locked ? `<span class="cloze-gap is-filled">${correctAnswerText(question)}</span>` : '<span class="cloze-gap" aria-hidden="true"></span>')
+    : question.q;
+
+  const isLastQuestion = quiz.isEndless ? (locked && !isCorrect) : index === total - 1;
   const feedbackHtml = locked ? `
     <div class="quiz-feedback ${isCorrect ? 'correct' : 'wrong'}" role="status">
       <div class="feedback-head">
         <span class="feedback-icon">${icon(isCorrect ? 'check' : 'x')}</span>
         <div class="feedback-copy">
           <strong>${isCorrect ? 'Richtig!' : timedOut ? 'Zeit abgelaufen.' : 'Leider falsch.'}</strong>
-          <span>${isCorrect ? 'Genau richtig ausgewählt.' : `Richtig wäre: „${question.options[question.answer]}“.`}</span>
+          <span>${isCorrect ? (type === 'estimate' ? `Deine Schätzung: ${formatAnswer(question, selected)}.` : 'Genau richtig beantwortet.') : `Richtig wäre: „${correctAnswerText(question)}“.`}</span>
         </div>
       </div>
       <p class="feedback-text">${question.explain}</p>
-      <button class="btn btn-primary btn-lg" type="button" data-action="quiz-next">${index === total - 1 ? 'Ergebnis ansehen' : 'Nächste Frage'} ${icon('arrowRight')}</button>
+      <button class="btn btn-primary btn-lg" type="button" data-action="quiz-next">${isLastQuestion ? 'Ergebnis ansehen' : 'Nächste Frage'} ${icon('arrowRight')}</button>
     </div>` : `
-    <p class="quiz-hint">${icon('info')} ${quiz.timer ? 'Schnell und sicher – nach Ablauf zählt die Frage als nicht beantwortet.' : 'Wähle eine Antwort. Die Erklärung erscheint sofort.'}</p>`;
+    <p class="quiz-hint">${icon('info')} ${quiz.timer ? 'Schnell und sicher – nach Ablauf zählt die Frage als nicht beantwortet.' : 'Beantworte die Frage. Die Erklärung erscheint sofort.'}</p>`;
 
   return `
     <div class="focus-shell quiz-shell">
       <div class="focus-top">
         <button class="icon-btn" type="button" data-action="quiz-quit" aria-label="Quiz beenden">${icon('x')}</button>
         <div class="focus-progress">
-          <div class="fp-labels"><span>${quiz.isDaily ? 'Tagesmix' : quiz.title}</span><span>Frage ${index + 1} / ${total}</span></div>
-          <div class="fp-track" role="progressbar" aria-label="Quizfortschritt" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${index + (locked ? 1 : 0)}"><div class="fp-fill" style="width:${progress}%"></div></div>
+          <div class="fp-labels"><span>${quiz.isDaily ? 'Tagesmix' : quiz.isEndless ? `${quiz.title} · Endlos` : quiz.title}</span><span>Frage ${index + 1}${quiz.isEndless ? '' : ` / ${total}`}</span></div>
+          <div class="fp-track" role="progressbar" aria-label="Quizfortschritt" aria-valuemin="0" aria-valuemax="${quiz.isEndless ? index + 1 : total}" aria-valuenow="${index + (locked ? 1 : 0)}"><div class="fp-fill" style="width:${progress}%"></div></div>
         </div>
         ${quiz.timer
           ? `<div class="timer-pill ${locked ? 'is-muted' : ''}" id="quiz-timer-pill">${icon('clock')} <span id="quiz-timer-label">${locked ? '–' : `${initialRemaining} s`}</span></div>`
@@ -1811,13 +2076,17 @@ function renderQuizPlay() {
       <div class="quiz-stage">
         ${quiz.timer && !locked ? `<div class="quiz-timer-track"><div class="quiz-timer-fill" id="quiz-timer-fill" style="width:${initialPct}%"></div></div>` : ''}
         <div class="quiz-card-focus fade-in">
-          <div class="quiz-question-meta"><span class="quiz-kicker">${quiz.isDaily ? question.theme : quiz.subtitle}</span><span class="quiz-qcount">Frage ${index + 1} von ${total}</span></div>
-          <h1 class="quiz-qtext">${question.q}</h1>
-          <div class="quiz-options" role="group" aria-label="Antwortmöglichkeiten">${optionsHtml}</div>
+          <div class="quiz-question-meta"><span class="quiz-kicker">${quiz.isDaily ? question.theme : quiz.isEndless ? 'Endlos · Kopfsprint' : quiz.subtitle}</span><span class="quiz-qcount">${quiz.isEndless ? `Serie: ${qz.answers.slice(0, index).filter((value, i) => isAnswerCorrect(quiz.questions[i], value)).length}` : `Frage ${index + 1} von ${total}`}</span></div>
+          <h1 class="quiz-qtext">${questionText}</h1>
+          ${type === 'truefalse' ? '<p class="tf-prompt">Ist die Aussage wahr oder falsch?</p>' : ''}
+          ${type === 'cloze' ? '<p class="cloze-prompt">Welches Wort passt in die Lücke?</p>' : ''}
+          ${type === 'estimate' ? '<p class="cloze-prompt">Schätze die Zahl – eine ungefähre Angabe zählt.</p>' : ''}
+          ${type === 'match' ? '<p class="cloze-prompt">Ordne jedem Begriff die passende Zuordnung zu.</p>' : ''}
+          ${answerArea}
           ${feedbackHtml}
         </div>
       </div>
-      <p class="focus-foot">${quiz.timer ? 'Kopfrechnen auf Zeit · 15 Sekunden pro Frage' : quiz.isReview ? 'Fehlertraining · richtige Antworten verschwinden aus der Liste' : 'Kopfraum Quiz · sofortiges Feedback mit Erklärung'}</p>
+      <p class="focus-foot">${quiz.timer ? `Kopfsprint · ${quiz.timer} Sekunden pro Frage${quiz.isEndless ? ' · Endlos' : ''}` : quiz.isReview ? 'Fehlertraining · richtige Antworten verschwinden aus der Liste' : 'Kopfraum Quiz · sofortiges Feedback mit Erklärung'}</p>
     </div>`;
 }
 
@@ -1900,12 +2169,9 @@ function quizResultQuestions(record) {
   const legacy = quizForRecord(record);
   if (!legacy) return null;
   return legacy.questions.slice(0, record.total).map((question) => ({
+    ...question,
     id: question.id || null,
-    theme: question.theme || null,
-    q: question.q,
-    options: question.options,
-    answer: question.answer,
-    explain: question.explain
+    theme: question.theme || null
   }));
 }
 
@@ -1918,7 +2184,12 @@ function renderQuizResult(quizId) {
     subtitle: record.subtitle || '',
     accent: record.accent || 'lime'
   };
-  const message = quizResultMessage(record.pct);
+  const message = record.isEndless
+    ? {
+        title: record.streak > 0 ? `${record.streak} ${record.streak === 1 ? 'Frage' : 'Fragen'} in Folge!` : 'Endlos beendet.',
+        text: record.streak > 0 ? 'Eine falsche Antwort hat die Serie beendet. Dein Endlos-Bestwert bleibt gespeichert – schaffst du mehr?' : 'Die erste Frage war nicht dabei. Versuch es gleich noch einmal.'
+      }
+    : quizResultMessage(record.pct);
   const dateText = record.isDaily
     ? formatTodayLong(new Date(record.date))
     : formatDate(record.date, { day: '2-digit', month: 'long', year: 'numeric' });
@@ -1926,10 +2197,9 @@ function renderQuizResult(quizId) {
 
   const review = questions.map((question, index) => {
     const given = record.answers[index];
-    const ok = given === question.answer;
-    const yourText = given === null || given === undefined || !question.options[given] ? 'Keine Antwort' : question.options[given];
-    const yourTag = `<span class="answer-tag ${ok ? 'correct' : 'wrong'}">${icon(ok ? 'check' : 'x')} ${yourText}</span>`;
-    const correctTag = ok ? '' : `<span class="answer-arrow">${icon('arrowRight')}</span><span class="answer-tag correct">${icon('check')} ${question.options[question.answer]}</span>`;
+    const ok = isAnswerCorrect(question, given);
+    const yourTag = `<span class="answer-tag ${ok ? 'correct' : 'wrong'}">${icon(ok ? 'check' : 'x')} ${formatAnswer(question, given)}</span>`;
+    const correctTag = ok ? '' : `<span class="answer-arrow">${icon('arrowRight')}</span><span class="answer-tag correct">${icon('check')} ${correctAnswerText(question)}</span>`;
     const themeTag = record.isDaily && question.theme ? ` · ${question.theme}` : '';
     return `
       <div class="review-item answer-review-item">
@@ -1954,7 +2224,7 @@ function renderQuizResult(quizId) {
 
   return `
     <div class="container page-container quiz-result-page">
-      ${record.pct >= 80 ? confettiMarkup() : ''}
+      ${(record.isEndless ? record.streak >= 10 : record.pct >= 80) ? confettiMarkup() : ''}
       <div class="result-topline"><span class="eyebrow"><span class="eyebrow-dot"></span> ${record.isDaily ? 'Tagesmix' : meta.subtitle}</span><a class="back-link inline" href="#/quizze">${icon('arrowLeft')} Alle Quizze</a></div>
       <section class="quiz-result-hero accent-${meta.accent}">
         <div class="qr-copy">
@@ -1962,7 +2232,7 @@ function renderQuizResult(quizId) {
           <h1 class="qr-title">${message.title}</h1>
           <p class="qr-text">${message.text}</p>
           <div class="qr-meta">
-            <span>${icon('check')} ${record.correct} von ${record.total} richtig</span>
+            <span>${record.isEndless ? `${icon('bolt')} Endlos · ${record.streak} in Folge` : `${icon('check')} ${record.correct} von ${record.total} richtig`}</span>
             ${record.newBest ? `<span class="new-best">${icon('trophy')} Neuer Bestwert</span>` : `<span>${icon('sparkles')} ${formatPct(record.pct)} Trefferquote</span>`}
             ${record.isReview ? (openWrong > 0 ? `<span>${icon('refresh')} ${openWrong} offen</span>` : `<span>${icon('check')} Alle falschen Fragen sitzen</span>`) : ''}
           </div>
@@ -1991,11 +2261,18 @@ function renderQuizResult(quizId) {
 /* Progress                                                            */
 /* ------------------------------------------------------------------ */
 
+function deltaChip(value, unit = '') {
+  if (value === null || value === undefined) return '<span class="delta-chip is-flat">–</span>';
+  if (value === 0) return `<span class="delta-chip is-flat">±0${unit}</span>`;
+  const sign = value > 0 ? '+' : '−';
+  return `<span class="delta-chip ${value > 0 ? 'is-up' : 'is-down'}">${sign}${Math.abs(value)}${unit}</span>`;
+}
+
 function renderProgress() {
   const rounds = quizRoundsPlayed();
   const streak = getStreak();
-  const history = store.quizHistory;
-  const hasSomething = store.iqHistory.length > 0 || rounds > 0 || history.length > 0 || activeIq;
+  const allHistory = store.quizHistory;
+  const hasSomething = store.iqHistory.length > 0 || rounds > 0 || allHistory.length > 0 || activeIq;
 
   if (!hasSomething) {
     return `
@@ -2013,6 +2290,9 @@ function renderProgress() {
       </div>`;
   }
 
+  const filter = QUIZZES.some((quiz) => quiz.id === state.progressFilter) ? state.progressFilter : 'all';
+  const history = filter === 'all' ? allHistory : allHistory.filter((entry) => entry.quizId === filter);
+  const filterLabel = filter === 'all' ? 'alle Quizze' : (QUIZ_BY_ID[filter]?.title || 'Quiz');
   const latestIq = store.iqHistory[store.iqHistory.length - 1];
   const recentHistory = [...history].reverse();
   const avgPct = history.length ? Math.round(history.reduce((sum, entry) => sum + entry.pct, 0) / history.length) : 0;
@@ -2021,6 +2301,14 @@ function renderProgress() {
   const openWrong = Object.values(wrongByQuiz).reduce((sum, count) => sum + count, 0);
   const bestStreak = longestStreak(store.activityDates);
   const calendar = buildActivityCalendar(store.activityDates, dateKey(), 12);
+  const week = weekReview(history, dateKey());
+  const insights = questionInsights(store.questionStats, { quizId: filter, limit: 4 });
+  const diffAcc = difficultyAccuracy(store.questionStats, filter);
+  const diffLevels = [1, 2, 3];
+
+  const filterOptions = [`<option value="all" ${filter === 'all' ? 'selected' : ''}>Alle Quizze</option>`]
+    .concat(QUIZZES.map((quiz) => `<option value="${quiz.id}" ${filter === quiz.id ? 'selected' : ''}>${quiz.title}</option>`))
+    .join('');
 
   const iqRows = [...store.iqHistory].reverse().slice(0, 6).map((entry) => {
     const position = clamp(((entry.iq - 55) / (145 - 55)) * 100, 2, 100);
@@ -2037,18 +2325,21 @@ function renderProgress() {
 
   const quizStatRows = QUIZZES.map((quiz) => {
     const stat = store.quizStats[quiz.id];
+    const plays = stat && stat.plays ? `${stat.plays}× gespielt` : stat && stat.endlessPlays ? `${stat.endlessPlays}× endlos` : 'noch nicht';
+    const bestText = stat && stat.plays ? `${stat.best}/${quiz.roundSize}` : '–';
+    const endlessText = quiz.id === 'tempo' && stat && stat.endlessBest ? ` · Endlos ${stat.endlessBest}` : '';
     return `
       <div class="quiz-stat-row">
         <span class="qs-name"><span class="qs-dot accent-${quiz.accent}"></span>${quiz.title}</span>
-        <span class="qs-plays">${stat && stat.plays ? `${stat.plays}× gespielt` : 'noch nicht'}</span>
-        <span class="qs-best">${stat && stat.plays ? `${stat.best}/${quiz.roundSize}` : '–'}</span>
+        <span class="qs-plays">${plays}</span>
+        <span class="qs-best">${bestText}${endlessText}</span>
       </div>`;
   }).join('');
 
   const recentRows = recentHistory.slice(0, 7).map((entry) => `
     <div class="recent-item">
       <div><strong>${entry.title}</strong><span>${formatDate(entry.date, { day: '2-digit', month: 'short', year: 'numeric' })}</span></div>
-      <span class="recent-score">${entry.correct}/${entry.total}</span>
+      <span class="recent-score">${entry.mode === 'endless' ? `${entry.correct} in Folge` : `${entry.correct}/${entry.total}`}</span>
       <span class="recent-pct">${entry.pct}%</span>
     </div>`).join('');
 
@@ -2070,7 +2361,7 @@ function renderProgress() {
 
   const trendEntries = history.slice(-12);
   const trendBars = trendEntries.map((entry) => {
-    const mode = entry.mode === 'daily' ? 'daily' : entry.mode === 'review' ? 'review' : 'round';
+    const mode = entry.mode === 'daily' ? 'daily' : entry.mode === 'review' ? 'review' : entry.mode === 'endless' ? 'endless' : 'round';
     const day = formatDate(entry.date, { day: '2-digit', month: '2-digit' });
     return `<div class="trend-col" title="${entry.title} · ${day}: ${entry.correct}/${entry.total} (${entry.pct}%)">
       <div class="trend-track"><div class="trend-bar is-${mode}" style="height:${Math.max(6, entry.pct)}%"></div></div>
@@ -2078,11 +2369,29 @@ function renderProgress() {
     </div>`;
   }).join('');
 
-  const calCells = calendar.columns.map((week) => `<div class="cal-week">${week.map((cell) => {
+  const calCells = calendar.columns.map((weekCol) => `<div class="cal-week">${weekCol.map((cell) => {
     const date = new Date(`${cell.key}T12:00:00`);
     const label = formatDate(date, { day: '2-digit', month: 'long', year: 'numeric' });
     return `<span class="cal-day${cell.active ? ' is-active' : ''}${cell.today ? ' is-today' : ''}${cell.future ? ' is-future' : ''}" title="${label}${cell.active ? ' · aktiv' : ''}"></span>`;
   }).join('')}</div>`).join('');
+
+  const insightCol = (title, iconName, rows, emptyText, tagClass) => `
+    <div class="insight-col">
+      <h3 class="recent-title">${icon(iconName)} ${title}</h3>
+      ${rows.length
+        ? rows.map((row) => `<div class="insight-row"><span class="insight-q">${row.q}</span><span class="insight-pct ${tagClass}">${row.pct}%</span></div>`).join('')
+        : `<p class="panel-empty-text">${emptyText}</p>`}
+    </div>`;
+
+  const difficultyRows = diffLevels.map((level) => {
+    const acc = diffAcc[level];
+    return `
+      <div class="topic-row">
+        <div class="topic-top"><span class="qs-name"><span class="qs-dot difficulty-${level}"></span>${DIFFICULTY_LABELS[level]}</span><span class="topic-pct">${acc.attempts ? `${acc.pct}%` : '–'}</span></div>
+        <div class="topic-bar"><div class="topic-fill difficulty-fill-${level}" style="width:${clamp(acc.pct, 2, 100)}%"></div></div>
+        <span class="topic-sub">${acc.attempts ? `${acc.correct} von ${acc.attempts} ${acc.attempts === 1 ? 'Antwort' : 'Antworten'} richtig` : 'Noch keine Antworten'}</span>
+      </div>`;
+  }).join('');
 
   return `
     <div class="container page-container">
@@ -2090,16 +2399,34 @@ function renderProgress() {
         <span class="eyebrow"><span class="eyebrow-dot"></span> Dein Fortschritt</span>
         <h1 class="page-title">Was du schon <span class="hl">geschafft hast.</span></h1>
         <p class="page-lead">Alles bleibt lokal in deinem Browser. Kein Konto, kein Server, kein Tracking – du kannst die Daten jederzeit löschen.</p>
+        <div class="progress-filter-row">
+          <label class="progress-filter-label" for="progress-filter">${icon('grid')} Verlauf filtern</label>
+          <select id="progress-filter" class="progress-filter" aria-label="Quiz für den Verlauf auswählen">${filterOptions}</select>
+        </div>
       </header>
 
       <div class="stats-strip progress-stats">
         <div class="stat-card"><span class="stat-label">Letzter IQ</span><strong class="stat-value">${latestIq ? latestIq.iq : '–'}</strong><span class="stat-note">${latestIq ? `95%-Intervall ${latestIq.ciLow}–${latestIq.ciHigh}` : 'Noch kein Test'}</span></div>
         <div class="stat-card"><span class="stat-label">Quizrunden</span><strong class="stat-value">${rounds}</strong><span class="stat-note">${rounds === 1 ? 'Eine Runde gespielt' : 'Runden gespielt'}</span></div>
-        <div class="stat-card"><span class="stat-label">Ø Trefferquote</span><strong class="stat-value">${history.length ? `${avgPct}%` : '–'}</strong><span class="stat-note">${history.length ? `aus ${history.length} gespeicherten Runden` : 'Noch keine Quizdaten'}</span></div>
+        <div class="stat-card"><span class="stat-label">Ø Trefferquote</span><strong class="stat-value">${history.length ? `${avgPct}%` : '–'}</strong><span class="stat-note">${history.length ? `aus ${history.length} ${history.length === 1 ? 'Runde' : 'Runden'} · ${filterLabel}` : `Noch keine Quizdaten · ${filterLabel}`}</span></div>
         <div class="stat-card"><span class="stat-label">Serie</span><strong class="stat-value">${streak} ${streak === 1 ? 'Tag' : 'Tage'}</strong><span class="stat-note">${streak > 0 ? 'Aktiv bleiben zahlt sich aus' : 'Heute starten'}</span></div>
       </div>
 
       ${activeIq ? `<div class="active-banner progress-active"><span class="active-dot"></span><div><strong>IQ-Test läuft noch</strong><span>Aufgabe ${Math.min(activeIq.index + 1, 19)} von 19 ist gespeichert.</span></div><a class="btn btn-primary" href="#/iq/test">Fortsetzen ${icon('arrowRight')}</a></div>` : ''}
+
+      <section class="panel week-panel">
+        <div class="panel-head row-head">
+          <div><h2 class="panel-title">Wochenrückblick</h2><p class="panel-sub">Die letzten 7 Tage im Vergleich zu den 7 Tagen davor · ${filterLabel}.</p></div>
+          <span class="panel-chip">${icon('calendar')} Letzte 7 Tage</span>
+        </div>
+        <div class="week-grid">
+          <div class="week-stat"><span class="week-label">Runden</span><strong class="week-value">${week.current.rounds}</strong>${deltaChip(week.delta.rounds)}<span class="week-prev">davor: ${week.previous.rounds}</span></div>
+          <div class="week-stat"><span class="week-label">Ø Trefferquote</span><strong class="week-value">${week.current.pct === null ? '–' : `${week.current.pct}%`}</strong>${deltaChip(week.delta.pct, ' %')}<span class="week-prev">${week.previous.pct === null ? 'davor: –' : `davor: ${week.previous.pct}%`}</span></div>
+          <div class="week-stat"><span class="week-label">Richtige Antworten</span><strong class="week-value">${week.current.correct}</strong>${deltaChip(week.delta.correct)}<span class="week-prev">davor: ${week.previous.correct}</span></div>
+          <div class="week-stat"><span class="week-label">Aktive Tage</span><strong class="week-value">${week.current.days}</strong>${deltaChip(week.delta.days)}<span class="week-prev">davor: ${week.previous.days}</span></div>
+        </div>
+        ${week.current.rounds === 0 ? `<p class="panel-footnote">${icon('info')} In den letzten 7 Tagen gibt es noch keine Runde${filter === 'all' ? '' : ' in diesem Quiz'} – Zeit für eine neue.</p>` : ''}
+      </section>
 
       <div class="progress-grid">
         <section class="panel">
@@ -2108,8 +2435,27 @@ function renderProgress() {
         </section>
 
         <section class="panel">
-          <div class="panel-head row-head"><div><h2 class="panel-title">Quiz-Bilanz</h2><p class="panel-sub">Bestwerte pro Thema und die letzten Runden.</p></div><span class="panel-chip">${rounds} ${rounds === 1 ? 'Runde' : 'Runden'}</span></div>
-          ${rounds > 0 ? `<div class="quiz-stat-list">${quizStatRows}</div>${recentHistory.length ? `<div class="recent-block"><h3 class="recent-title">Zuletzt gespielt</h3><div class="recent-list">${recentRows}</div></div>` : ''}` : `<div class="panel-empty"><p>Noch kein Quiz gespielt.</p><a class="btn btn-secondary" href="#/quizze">${icon('grid')} Quiz auswählen</a></div>`}
+          <div class="panel-head row-head"><div><h2 class="panel-title">Quiz-Bilanz</h2><p class="panel-sub">Bestwerte pro Thema und die letzten Runden${filter === 'all' ? '' : ` · ${filterLabel}`}.</p></div><span class="panel-chip">${rounds} ${rounds === 1 ? 'Runde' : 'Runden'}</span></div>
+          ${rounds > 0 ? `<div class="quiz-stat-list">${quizStatRows}</div>${recentHistory.length ? `<div class="recent-block"><h3 class="recent-title">Zuletzt gespielt</h3><div class="recent-list">${recentRows}</div></div>` : `<div class="recent-block"><p class="panel-empty-text">Keine gespeicherten Runden für ${filterLabel}.</p></div>`}` : `<div class="panel-empty"><p>Noch kein Quiz gespielt.</p><a class="btn btn-secondary" href="#/quizze">${icon('grid')} Quiz auswählen</a></div>`}
+        </section>
+      </div>
+
+      <div class="progress-grid progress-grid-extra">
+        <section class="panel">
+          <div class="panel-head"><h2 class="panel-title">Starke &amp; wackelige Fragen</h2><p class="panel-sub">Fragen, die du mindestens zweimal beantwortet hast – nach Trefferquote · ${filterLabel}.</p></div>
+          ${insights.strong.length || insights.shaky.length
+            ? `<div class="insight-columns">
+                ${insightCol('Stark', 'check', insights.strong, 'Noch keine Frage mit mindestens 80 % Trefferquote.', 'pos')}
+                ${insightCol('Wackelig', 'refresh', insights.shaky, 'Keine Frage unter 50 % – gut so.', 'neg')}
+              </div>`
+            : `<div class="panel-empty"><p>Beantworte eine Frage zweimal, dann siehst du hier deine stärksten und wackeligsten Fragen${filter === 'all' ? '' : ` aus ${filterLabel}`}.</p><a class="btn btn-secondary" href="#/quizze">${icon('grid')} Quiz spielen</a></div>`}
+        </section>
+
+        <section class="panel">
+          <div class="panel-head"><h2 class="panel-title">Nach Schwierigkeit</h2><p class="panel-sub">Trefferquote je Schwierigkeitsstufe. Jede Runde mischt leicht, mittel und schwer · ${filterLabel}.</p></div>
+          ${diffLevels.some((level) => diffAcc[level].attempts)
+            ? `<div class="topic-list">${difficultyRows}</div>`
+            : `<div class="panel-empty"><p>Sobald du Fragen beantwortest, siehst du hier, wie gut du leichte, mittlere und schwere Fragen triffst.</p><a class="btn btn-secondary" href="#/quizze">${icon('grid')} Quiz spielen</a></div>`}
         </section>
       </div>
 
@@ -2129,15 +2475,15 @@ function renderProgress() {
 
       <section class="panel activity-panel">
         <div class="panel-head row-head">
-          <div><h2 class="panel-title">Aktivität & Verlauf</h2><p class="panel-sub">Deine letzten ${trendEntries.length} Quizrunden und die letzten 12 Wochen auf einen Blick.</p></div>
+          <div><h2 class="panel-title">Aktivität & Verlauf</h2><p class="panel-sub">Deine letzten ${trendEntries.length} Quizrunden${filter === 'all' ? '' : ` (${filterLabel})`} und die letzten 12 Wochen auf einen Blick.</p></div>
           <span class="panel-chip">${icon('flame')} Längste Serie: ${bestStreak} ${bestStreak === 1 ? 'Tag' : 'Tage'}</span>
         </div>
         <div class="activity-grid">
           <div class="activity-block">
             <h3 class="recent-title">Trefferquote der letzten Runden</h3>
             ${trendEntries.length
-              ? `<div class="trend-chart" role="img" aria-label="Balkendiagramm der Trefferquote der letzten ${trendEntries.length} Runden">${trendBars}</div><div class="trend-axis"><span>${formatDate(trendEntries[0].date, { day: '2-digit', month: 'short' })}</span><span>${formatDate(trendEntries[trendEntries.length - 1].date, { day: '2-digit', month: 'short' })}</span></div><div class="trend-legend"><span><i class="is-round"></i>Quiz</span><span><i class="is-daily"></i>Tagesmix</span><span><i class="is-review"></i>Fehlertraining</span></div>`
-              : `<p class="panel-empty-text">Noch keine Quizrunden gespeichert.</p>`}
+              ? `<div class="trend-chart" role="img" aria-label="Balkendiagramm der Trefferquote der letzten ${trendEntries.length} Runden">${trendBars}</div><div class="trend-axis"><span>${formatDate(trendEntries[0].date, { day: '2-digit', month: 'short' })}</span><span>${formatDate(trendEntries[trendEntries.length - 1].date, { day: '2-digit', month: 'short' })}</span></div><div class="trend-legend"><span><i class="is-round"></i>Quiz</span><span><i class="is-daily"></i>Tagesmix</span><span><i class="is-review"></i>Fehlertraining</span><span><i class="is-endless"></i>Endlos</span></div>`
+              : `<p class="panel-empty-text">Noch keine Quizrunden${filter === 'all' ? '' : ` für ${filterLabel}`} gespeichert.</p>`}
           </div>
           <div class="activity-block">
             <h3 class="recent-title">Deine letzten 12 Wochen</h3>
@@ -2310,15 +2656,58 @@ app.addEventListener('click', (event) => {
     case 'quiz-select': selectQuizAnswer(Number(target.dataset.index)); break;
     case 'quiz-next': nextQuizQuestion(); break;
     case 'quiz-quit': quitQuiz(); break;
+    case 'quiz-check-estimate': submitEstimateAnswer(); break;
+    case 'match-left': selectMatchLeft(Number(target.dataset.index)); break;
+    case 'match-right': assignMatchRight(Number(target.dataset.index)); break;
+    case 'quiz-check-match': submitMatchAnswer(); break;
+    case 'tempo-time':
+      if (state.quiz?.setup) { state.quiz.seconds = Number(target.dataset.seconds); paint(); }
+      break;
+    case 'tempo-mode':
+      if (state.quiz?.setup) { state.quiz.mode = target.dataset.mode; paint(); }
+      break;
+    case 'tempo-start': startTempoQuiz(); break;
+    case 'theme-toggle': openThemeModal(); break;
+    case 'set-theme': setThemeMode(target.dataset.mode); break;
     case 'share-quiz': shareQuizResult(); break;
     case 'install': handleInstall(); break;
     case 'reset-data': resetAllData(); break;
-    case 'theme-toggle': toggleTheme(); break;
     default: break;
   }
 });
 
+app.addEventListener('change', (event) => {
+  if (event.target && event.target.id === 'progress-filter') {
+    state.progressFilter = event.target.value || 'all';
+    paint();
+  }
+});
+
+app.addEventListener('submit', (event) => {
+  if (event.target && event.target.id === 'estimate-form') {
+    event.preventDefault();
+    submitEstimateAnswer();
+  }
+});
+
+modalRoot.addEventListener('change', (event) => {
+  const target = event.target;
+  if (!target) return;
+  if (target.id === 'theme-from' || target.id === 'theme-to') {
+    const prefs = themePrefs();
+    if (target.id === 'theme-from') prefs.from = target.value || prefs.from;
+    else prefs.to = target.value || prefs.to;
+    saveThemePrefs(prefs);
+    applyTheme();
+  }
+});
+
 modalRoot.addEventListener('click', (event) => {
+  const themeButton = event.target.closest('[data-action="set-theme"]');
+  if (themeButton) {
+    setThemeMode(themeButton.dataset.mode);
+    return;
+  }
   if (event.target.closest('[data-action="modal-confirm"]')) {
     const callback = pendingConfirm;
     closeModal();
@@ -2366,48 +2755,116 @@ window.addEventListener('appinstalled', () => {
 /* Theme (light / dark)                                                */
 /* ------------------------------------------------------------------ */
 
-function storedTheme() {
-  const value = safeRead(THEME_KEY);
-  return value === 'dark' || value === 'light' ? value : null;
+const THEME_MODES = [
+  { mode: 'system', label: 'System', note: 'Wie dein Gerät', icon: 'sparkles' },
+  { mode: 'light', label: 'Hell', note: 'Papier & Tinte', icon: 'sun' },
+  { mode: 'dark', label: 'Dunkel', note: 'Weiches Dunkel', icon: 'moon' },
+  { mode: 'oled', label: 'OLED-Schwarz', note: 'Reines Schwarz', icon: 'moon' },
+  { mode: 'auto', label: 'Zeitplan', note: 'Dunkel nach Uhrzeit', icon: 'clock' }
+];
+const DEFAULT_THEME = { mode: 'system', from: '20:00', to: '07:00' };
+
+function sanitizeClock(value, fallback) {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(String(value || '')) ? value : fallback;
+}
+
+function themePrefs() {
+  const raw = safeRead(THEME_KEY);
+  if (raw === 'light' || raw === 'dark') return { ...DEFAULT_THEME, mode: raw };
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_THEME };
+  const mode = THEME_MODES.some((entry) => entry.mode === raw.mode) ? raw.mode : 'system';
+  return { mode, from: sanitizeClock(raw.from, DEFAULT_THEME.from), to: sanitizeClock(raw.to, DEFAULT_THEME.to) };
+}
+
+function saveThemePrefs(prefs) {
+  safeWrite(THEME_KEY, prefs);
 }
 
 function systemTheme() {
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
-function effectiveTheme() {
-  return storedTheme() || document.documentElement.dataset.theme || systemTheme();
+function clockMinutes(text) {
+  const parts = String(text || '').split(':').map(Number);
+  return parts.length === 2 && parts.every(Number.isFinite) ? parts[0] * 60 + parts[1] : 0;
 }
 
-function applyTheme(theme) {
+function inDarkSchedule(from, to, date = new Date()) {
+  const now = date.getHours() * 60 + date.getMinutes();
+  const start = clockMinutes(from);
+  const end = clockMinutes(to);
+  if (start === end) return false;
+  return start < end ? now >= start && now < end : now >= start || now < end;
+}
+
+function effectiveTheme() {
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+}
+
+function applyTheme() {
+  const prefs = themePrefs();
+  let theme = 'light';
+  let palette = '';
+  if (prefs.mode === 'dark') theme = 'dark';
+  else if (prefs.mode === 'oled') { theme = 'dark'; palette = 'oled'; }
+  else if (prefs.mode === 'auto') { if (inDarkSchedule(prefs.from, prefs.to)) theme = 'dark'; }
+  else if (prefs.mode === 'system') theme = systemTheme();
   document.documentElement.dataset.theme = theme;
+  if (palette) document.documentElement.dataset.palette = palette;
+  else delete document.documentElement.dataset.palette;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', theme === 'dark' ? '#0E1512' : '#15231B');
+  if (meta) meta.setAttribute('content', palette === 'oled' ? '#000000' : theme === 'dark' ? '#0E1512' : '#15231B');
   document.querySelectorAll('[data-action="theme-toggle"]').forEach((button) => {
-    const dark = theme === 'dark';
-    button.innerHTML = icon(dark ? 'sun' : 'moon');
-    button.setAttribute('aria-label', dark ? 'Helles Design aktivieren' : 'Dunkles Design aktivieren');
-    button.setAttribute('title', dark ? 'Helles Design' : 'Dunkles Design');
+    button.innerHTML = icon(theme === 'dark' ? 'sun' : 'moon');
   });
 }
 
 function renderThemeButton() {
   const dark = effectiveTheme() === 'dark';
-  return `<button class="icon-btn theme-toggle" type="button" data-action="theme-toggle" aria-label="${dark ? 'Helles Design aktivieren' : 'Dunkles Design aktivieren'}" title="${dark ? 'Helles Design' : 'Dunkles Design'}">${icon(dark ? 'sun' : 'moon')}</button>`;
+  return `<button class="icon-btn theme-toggle" type="button" data-action="theme-toggle" aria-label="Darstellung wählen" title="Darstellung">${icon(dark ? 'sun' : 'moon')}</button>`;
 }
 
-function toggleTheme() {
-  const next = effectiveTheme() === 'dark' ? 'light' : 'dark';
-  safeWrite(THEME_KEY, next);
-  applyTheme(next);
+function openThemeModal() {
+  const prefs = themePrefs();
+  const options = THEME_MODES.map((entry) => `
+    <button class="theme-option ${prefs.mode === entry.mode ? 'is-active' : ''}" type="button" data-action="set-theme" data-mode="${entry.mode}" aria-pressed="${prefs.mode === entry.mode}">
+      <span class="theme-option-icon">${icon(entry.icon)}</span>
+      <strong>${entry.label}</strong>
+      <span>${entry.note}</span>
+    </button>`).join('');
+  openModal(`
+    <div class="modal theme-modal" role="dialog" aria-modal="true" aria-labelledby="theme-title">
+      <button class="modal-x" data-action="close-modal" aria-label="Schließen">${icon('x')}</button>
+      <span class="modal-icon">${icon('moon')}</span>
+      <h2 class="modal-title" id="theme-title">Darstellung</h2>
+      <p class="modal-text">Wähle, wie Kopfraum aussehen soll. „Zeitplan“ schaltet nach Uhrzeit zwischen hell und dunkel um.</p>
+      <div class="theme-options" role="group" aria-label="Darstellung">${options}</div>
+      <div class="theme-schedule" ${prefs.mode === 'auto' ? '' : 'hidden'}>
+        <label class="theme-time"><span>Dunkel ab</span><input type="time" id="theme-from" value="${prefs.from}"></label>
+        <label class="theme-time"><span>Hell ab</span><input type="time" id="theme-to" value="${prefs.to}"></label>
+        <p class="theme-note">${icon('info')} Außerhalb dieser Zeiten ist Kopfraum hell. Bei gleicher Uhrzeit bleibt der Zeitplan aus.</p>
+      </div>
+      <button class="btn btn-primary btn-block" type="button" data-action="close-modal" data-autofocus>Fertig</button>
+    </div>`);
+}
+
+function setThemeMode(mode) {
+  if (!THEME_MODES.some((entry) => entry.mode === mode)) return;
+  const prefs = themePrefs();
+  prefs.mode = mode;
+  saveThemePrefs(prefs);
+  applyTheme();
+  openThemeModal();
 }
 
 function initTheme() {
-  const theme = storedTheme() || systemTheme();
-  applyTheme(theme);
+  applyTheme();
   window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
-    if (!storedTheme()) applyTheme(systemTheme());
+    if (themePrefs().mode === 'system') applyTheme();
   });
+  setInterval(() => {
+    if (themePrefs().mode === 'auto') applyTheme();
+  }, 30000);
 }
 
 /* ------------------------------------------------------------------ */

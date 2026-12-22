@@ -1,16 +1,22 @@
-// Casual quiz content. The question pools live in quiz-core.js and quiz-extra.js.
-// This module combines them, assigns stable question ids and exposes lookup tables.
+// Casual quiz content. The question pools live in quiz-core.js, quiz-extra.js and quiz-mixed.js.
+// This module combines them, assigns stable question ids and difficulty, and exposes lookup tables.
 
 import { CORE_QUIZZES } from './quiz-core.js';
 import { EXTRA_QUIZZES } from './quiz-extra.js';
+import { MIXED_QUESTIONS } from './quiz-mixed.js';
+import { DIFFICULTY_BY_QUIZ } from './quiz-difficulty.js';
 
 export const QUIZZES = [...CORE_QUIZZES, ...EXTRA_QUIZZES];
 
 for (const quiz of QUIZZES) {
   if (!quiz.roundSize) quiz.roundSize = 8;
+  const mixed = MIXED_QUESTIONS[quiz.id] || [];
+  quiz.questions = [...quiz.questions, ...mixed];
+  const levels = DIFFICULTY_BY_QUIZ[quiz.id] || [];
   quiz.questions.forEach((question, index) => {
     question.id = `${quiz.id}-${String(index + 1).padStart(2, '0')}`;
     question.quizId = quiz.id;
+    question.difficulty = levels[index] ?? 2;
   });
 }
 
@@ -19,6 +25,8 @@ export const QUIZ_BY_ID = Object.fromEntries(QUIZZES.map((quiz) => [quiz.id, qui
 export const QUESTION_BY_ID = Object.fromEntries(
   QUIZZES.flatMap((quiz) => quiz.questions.map((question) => [question.id, question]))
 );
+
+export { DIFFICULTY_LABELS } from './quiz-difficulty.js';
 
 export const IQ_DOMAIN_META = {
   V: {

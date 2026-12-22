@@ -3,7 +3,9 @@
 
 import { NORMS } from './norms.js';
 import { IQ_ITEMS, IQ_ITEM_BY_ID, IQ_SECTIONS } from './iq-data.js';
-import { QUIZZES, QUIZ_BY_ID, QUESTION_BY_ID } from './data.js';
+import { QUIZZES, QUIZ_BY_ID, QUESTION_BY_ID, DIFFICULTY_LABELS } from './data.js';
+
+export { DIFFICULTY_LABELS };
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -233,11 +235,55 @@ export function rawBound(raw, norms = NORMS) {
 /* Quiz helpers                                                        */
 /* ------------------------------------------------------------------ */
 
+/** Parse a numeric guess. Accepts comma decimals, plain numbers and German dot grouping. */
+export function parseEstimate(input) {
+  if (typeof input === 'number') return Number.isFinite(input) ? input : NaN;
+  let text = String(input ?? '').trim().replace(/\s/g, '');
+  if (!text) return NaN;
+  if (text.includes(',') && text.includes('.')) text = text.replace(/\./g, '').replace(',', '.');
+  else if (text.includes(',')) text = text.replace(',', '.');
+  else if (/^-?\d{1,3}(\.\d{3})+$/.test(text)) text = text.replace(/\./g, '');
+  const value = Number(text);
+  return Number.isFinite(value) ? value : NaN;
+}
+
+/** Check a given answer against a (prepared) question of any supported type. */
+export function isAnswerCorrect(question, given) {
+  if (given === null || given === undefined) return false;
+  const type = question.type || 'choice';
+  if (type === 'estimate') {
+    const value = parseEstimate(given);
+    if (!Number.isFinite(value)) return false;
+    const target = Number(question.answer);
+    const tolerance = Number.isFinite(question.tolerance) && question.tolerance > 0
+      ? Math.abs(target) * question.tolerance
+      : (Number(question.toleranceAbs) || 0);
+    return Math.abs(value - target) <= tolerance + 1e-9;
+  }
+  if (type === 'match') {
+    if (!Array.isArray(given)) return false;
+    const order = question.rightOrder || question.pairs.map((_, index) => index);
+    if (order.length !== given.length) return false;
+    return order.every((leftIndex, position) => given[leftIndex] === position);
+  }
+  return given === question.answer;
+}
+
+/** The answer value that isAnswerCorrect accepts as fully correct. */
+export function correctAnswerFor(question) {
+  const type = question.type || 'choice';
+  if (type === 'match') {
+    const order = question.rightOrder || question.pairs.map((_, index) => index);
+    return order.map((_, leftIndex) => order.indexOf(leftIndex));
+  }
+  return question.answer;
+}
+
 export function scoreQuiz(quiz, answers = []) {
   const total = quiz.questions.length;
   let correct = 0;
   quiz.questions.forEach((question, index) => {
-    if (answers[index] === question.answer) correct += 1;
+    if (isAnswerCorrect(question, answers[index])) correct += 1;
   });
   return {
     correct,
@@ -322,8 +368,23 @@ export function buildDailyQuiz(key = dateKey()) {
 
 export const REVIEW_LIMIT = 10;
 
-/** Shuffle a question's four options and move the answer index along. */
+/**
+ * Prepare a question for play: shuffle choice options, fix Wahr/Falsch order,
+ * shuffle the right column of a match, leave estimate questions as they are.
+ */
 export function prepareQuestion(question, rng = Math.random) {
+  const type = question.type || 'choice';
+  if (type === 'estimate') return { ...question };
+  if (type === 'match') {
+    const rightOrder = shuffle(question.pairs.map((_, index) => index), rng);
+    return {
+      ...question,
+      rightOrder,
+      options: rightOrder.map((index) => question.pairs[index].right),
+      answer: rightOrder.indexOf(0)
+    };
+  }
+  if (type === 'truefalse') return { ...question, options: [...question.options] };
   const order = shuffle(question.options.map((_, index) => index), rng);
   return {
     ...question,
@@ -332,11 +393,38 @@ export function prepareQuestion(question, rng = Math.random) {
   };
 }
 
-/** Draw a fresh round for a quiz: random pick from its pool plus shuffled options. */
+/** Target mix of easy / medium / hard questions for a round of the given size. */
+export function difficultyTargets(size) {
+  if (size <= 0) return { 1: 0, 2: 0, 3: 0 };
+  const easy = Math.round(size * 0.4);
+  const hard = Math.round(size * 0.25);
+  return { 1: easy, 2: Math.max(0, size - easy - hard), 3: hard };
+}
+
+/** Draw a fresh round for a quiz: balanced mix of difficulty levels plus shuffled options. */
 export function buildQuizRound(quiz, rng = Math.random) {
   const size = Math.min(quiz.roundSize || quiz.questions.length, quiz.questions.length);
-  const picked = shuffle(quiz.questions, rng).slice(0, size).map((question) => prepareQuestion(question, rng));
-  return { ...quiz, questions: picked };
+  const targets = difficultyTargets(size);
+  const buckets = { 1: [], 2: [], 3: [] };
+  const rest = [];
+  for (const question of shuffle(quiz.questions, rng)) {
+    const level = [1, 2, 3].includes(question.difficulty) ? question.difficulty : 2;
+    if (buckets[level].length < targets[level]) buckets[level].push(question);
+    else rest.push(question);
+  }
+  const picked = [...buckets[1], ...buckets[2], ...buckets[3]];
+  if (picked.length < size) picked.push(...rest.slice(0, size - picked.length));
+  const questions = shuffle(picked, rng).slice(0, size).map((question) => prepareQuestion(question, rng));
+  return { ...quiz, questions };
+}
+
+/** Draw one random question from a quiz pool, skipping ids that were already used (endless mode). */
+export function drawPoolQuestion(quiz, excludedIds = [], rng = Math.random) {
+  const excluded = new Set(excludedIds);
+  let candidates = quiz.questions.filter((question) => !excluded.has(question.id));
+  if (!candidates.length) candidates = quiz.questions;
+  const pick = candidates[Math.min(candidates.length - 1, Math.floor(rng() * candidates.length))];
+  return prepareQuestion(pick, rng);
 }
 
 /** Build a training round from questions that were answered wrong last time. */
@@ -410,6 +498,93 @@ export function topicAccuracy(questionStats = {}) {
   return acc;
 }
 
+/** Summary of quiz history entries between two day keys (inclusive). */
+export function periodSummary(history = [], startKey, endKey) {
+  const days = new Set();
+  let rounds = 0;
+  let correct = 0;
+  let total = 0;
+  for (const entry of history) {
+    if (!entry || !entry.date) continue;
+    const key = dateKey(new Date(entry.date));
+    if (key < startKey || key > endKey) continue;
+    rounds += 1;
+    correct += entry.correct || 0;
+    total += entry.total || 0;
+    days.add(key);
+  }
+  return { rounds, correct, total, days: days.size, pct: total ? Math.round((correct / total) * 100) : null };
+}
+
+/** Rolling week review: last 7 days compared with the 7 days before. */
+export function weekReview(history = [], todayKey = dateKey()) {
+  const current = periodSummary(history, addDaysKey(todayKey, -6), todayKey);
+  const previous = periodSummary(history, addDaysKey(todayKey, -13), addDaysKey(todayKey, -7));
+  return {
+    current,
+    previous,
+    delta: {
+      rounds: current.rounds - previous.rounds,
+      pct: current.pct === null || previous.pct === null ? null : current.pct - previous.pct,
+      correct: current.correct - previous.correct,
+      days: current.days - previous.days
+    }
+  };
+}
+
+/** Strongest and shakiest questions based on per-question statistics. */
+export function questionInsights(questionStats = {}, { minAttempts = 2, limit = 4, quizId = null } = {}) {
+  const rows = [];
+  for (const [id, stat] of Object.entries(questionStats)) {
+    const question = QUESTION_BY_ID[id];
+    if (!question || !stat || (stat.attempts || 0) < minAttempts) continue;
+    if (quizId && quizId !== 'all' && question.quizId !== quizId) continue;
+    const attempts = stat.attempts;
+    const correct = stat.correct || 0;
+    rows.push({
+      id,
+      quizId: question.quizId,
+      q: question.q,
+      attempts,
+      correct,
+      wrong: stat.wrong || 0,
+      pct: Math.round((correct / attempts) * 100),
+      lastCorrect: stat.lastCorrect
+    });
+  }
+  const strong = rows
+    .filter((row) => row.pct >= 80)
+    .sort((a, b) => b.pct - a.pct || b.attempts - a.attempts || a.q.localeCompare(b.q))
+    .slice(0, limit);
+  const shaky = rows
+    .filter((row) => row.pct <= 50)
+    .sort((a, b) => a.pct - b.pct || b.wrong - a.wrong || a.q.localeCompare(b.q))
+    .slice(0, limit);
+  return { strong, shaky };
+}
+
+/** Accuracy per difficulty level (1 = leicht, 2 = mittel, 3 = schwer). */
+export function difficultyAccuracy(questionStats = {}, quizId = null) {
+  const acc = {
+    1: { attempts: 0, correct: 0, pct: 0 },
+    2: { attempts: 0, correct: 0, pct: 0 },
+    3: { attempts: 0, correct: 0, pct: 0 }
+  };
+  for (const [id, stat] of Object.entries(questionStats)) {
+    const question = QUESTION_BY_ID[id];
+    if (!question || !stat || !stat.attempts) continue;
+    if (quizId && quizId !== 'all' && question.quizId !== quizId) continue;
+    const level = [1, 2, 3].includes(question.difficulty) ? question.difficulty : 2;
+    acc[level].attempts += stat.attempts;
+    acc[level].correct += stat.correct || 0;
+  }
+  for (const level of [1, 2, 3]) {
+    acc[level].pct = acc[level].attempts ? Math.round((acc[level].correct / acc[level].attempts) * 100) : 0;
+    acc[level].label = DIFFICULTY_LABELS[level];
+  }
+  return acc;
+}
+
 /* ------------------------------------------------------------------ */
 /* Activity: longest streak and calendar                               */
 /* ------------------------------------------------------------------ */
@@ -477,11 +652,35 @@ export function validateContent() {
       if (typeof question.q !== 'string' || question.q.trim().length < 5) problems.push(`${where}: Fragetext fehlt`);
       if (questionTexts.has(question.q)) problems.push(`${where}: doppelte Frage`);
       questionTexts.add(question.q);
-      if (!Array.isArray(question.options) || question.options.length !== 4) problems.push(`${where}: braucht genau 4 Optionen`);
-      else if (new Set(question.options).size !== 4) problems.push(`${where}: Optionen müssen verschieden sein`);
-      if (!Number.isInteger(question.answer) || question.answer < 0 || question.answer >= question.options.length) problems.push(`${where}: ungültiger Antwortindex`);
+      if (![1, 2, 3].includes(question.difficulty)) problems.push(`${where}: Schwierigkeit muss 1, 2 oder 3 sein`);
+      const type = question.type || 'choice';
+      if (type === 'estimate') {
+        if (!Number.isFinite(question.answer)) problems.push(`${where}: Schätzwert fehlt`);
+        if (!(question.tolerance > 0) && !(question.toleranceAbs > 0)) problems.push(`${where}: Toleranz fehlt`);
+      } else if (type === 'match') {
+        if (!Array.isArray(question.pairs) || question.pairs.length < 3) problems.push(`${where}: Zuordnung braucht mindestens 3 Paare`);
+        else {
+          const lefts = question.pairs.map((pair) => pair?.left);
+          const rights = question.pairs.map((pair) => pair?.right);
+          if (new Set(lefts).size !== lefts.length || new Set(rights).size !== rights.length) problems.push(`${where}: Paare müssen eindeutig sein`);
+          if ([...lefts, ...rights].some((value) => typeof value !== 'string' || !value.trim())) problems.push(`${where}: Paar unvollständig`);
+        }
+      } else if (type === 'truefalse') {
+        if (!Array.isArray(question.options) || question.options.join('|') !== 'Wahr|Falsch') problems.push(`${where}: Wahr/Falsch braucht die Optionen Wahr und Falsch`);
+        else if (!Number.isInteger(question.answer) || question.answer < 0 || question.answer > 1) problems.push(`${where}: ungültiger Antwortindex`);
+      } else {
+        if (!Array.isArray(question.options) || question.options.length !== 4) problems.push(`${where}: braucht genau 4 Optionen`);
+        else if (new Set(question.options).size !== 4) problems.push(`${where}: Optionen müssen verschieden sein`);
+        if (!Number.isInteger(question.answer) || question.answer < 0 || question.answer >= 4) problems.push(`${where}: ungültiger Antwortindex`);
+        if (type === 'cloze' && !question.q.includes('___')) problems.push(`${where}: Lückentext braucht eine ___ Lücke`);
+      }
       if (typeof question.explain !== 'string' || question.explain.length <= 30) problems.push(`${where}: Erklärung fehlt oder ist zu kurz`);
     });
+    const targets = difficultyTargets(Math.min(quiz.roundSize || quiz.questions.length, quiz.questions.length));
+    for (const level of [1, 2, 3]) {
+      const count = quiz.questions.filter((question) => question.difficulty === level).length;
+      if (count < targets[level]) problems.push(`${quiz.id}: nur ${count} Fragen der Stufe ${level}, ${targets[level]} nötig`);
+    }
   }
   if (QUIZZES.length < 10) problems.push(`Mindestens 10 Quizze erwartet, gefunden ${QUIZZES.length}`);
 

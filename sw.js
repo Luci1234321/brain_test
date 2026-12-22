@@ -1,5 +1,5 @@
 // Kopfraum service worker: offline-ready app shell with network-first updates.
-const CACHE_NAME = 'kopfraum-v3';
+const CACHE_NAME = 'kopfraum-v4';
 
 const PRECACHE = [
   './',
@@ -9,6 +9,8 @@ const PRECACHE = [
   './data.js',
   './quiz-core.js',
   './quiz-extra.js',
+  './quiz-mixed.js',
+  './quiz-difficulty.js',
   './version.js',
   './iq-data.js',
   './scoring.js',

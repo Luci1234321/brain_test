@@ -11,10 +11,34 @@
     (function () {
       try {
         var stored = localStorage.getItem('kopfraum.theme.v1');
-        var theme = stored === '"dark"' || stored === '"light"'
-          ? stored.slice(1, -1)
-          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        var prefs = null;
+        try { prefs = stored ? JSON.parse(stored) : null; } catch (e) { prefs = null; }
+        if (typeof prefs === 'string') prefs = { mode: prefs };
+        if (!prefs || typeof prefs !== 'object') prefs = { mode: 'system' };
+        var mode = prefs.mode || 'system';
+        var systemDark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        var toMin = function (text, fallback) {
+          var m = /^(\d{1,2}):(\d{2})$/.exec(text || '');
+          return m ? Number(m[1]) * 60 + Number(m[2]) : fallback;
+        };
+        var inSchedule = function () {
+          var now = new Date();
+          var cur = now.getHours() * 60 + now.getMinutes();
+          var from = toMin(prefs.from, 20 * 60);
+          var to = toMin(prefs.to, 7 * 60);
+          if (from === to) return false;
+          return from < to ? (cur >= from && cur < to) : (cur >= from || cur < to);
+        };
+        var theme = 'light';
+        var palette = '';
+        if (mode === 'dark') theme = 'dark';
+        else if (mode === 'oled') { theme = 'dark'; palette = 'oled'; }
+        else if (mode === 'auto') { if (inSchedule()) theme = 'dark'; }
+        else if (mode === 'light') theme = 'light';
+        else theme = systemDark ? 'dark' : 'light';
         document.documentElement.dataset.theme = theme;
+        if (palette) document.documentElement.dataset.palette = palette;
+        else delete document.documentElement.dataset.palette;
       } catch (error) { /* storage can be unavailable */ }
     })();
   </script>

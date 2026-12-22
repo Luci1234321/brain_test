@@ -23,10 +23,13 @@ führt die Tests für Auswertung, Normumrechnung und Inhaltsprüfung aus (Node-e
 - **IQ-Test:** 19 Aufgaben in drei Bereichen (Sprache, räumliches Denken, Gedächtnis), 10–15 Minuten. Mehrfachauswahl mit +1 / −1, Auswertung an 3.194 Datensätzen, Perzentilrang, IQ-Schätzung (M = 100, SD = 15), 95%-Intervall und Bereichsprofil.
 - **Antwort-Review:** Alle 19 Aufgaben mit der eigenen Auswahl, den richtigen Antworten und den Bildern.
 - **Fortsetzen & Speichern:** Ein laufender Test wird lokal gespeichert und kann nach einer Unterbrechung fortgesetzt werden. Verlauf, Bestwerte und Serie bleiben im Browser.
-- **Zehn Quizze mit großem Fragenpool:** Allgemeinwissen, Wortschatz & Sprache, Zahlen & Logik, Natur & Technik, Welt & Geografie, Kopfrechnen auf Zeit (15 Sekunden pro Frage), Geschichte, Kunst & Musik, Film & Serien, Logik & Muster. 176 Fragen insgesamt; jede Runde zieht zufällig 8 Fragen (Kopfsprint 10) und mischt die Antworten (auch im Tagesmix). Sofortiges Feedback mit Erklärung.
+- **Zehn Quizze mit großem Fragenpool:** Allgemeinwissen, Wortschatz & Sprache, Zahlen & Logik, Natur & Technik, Welt & Geografie, Kopfsprint (Kopfrechnen auf Zeit), Geschichte, Kunst & Musik, Film & Serien, Logik & Muster. 212 Fragen insgesamt; jede Runde zieht zufällig 8 Fragen (Kopfsprint 10) und mischt die Antworten (auch im Tagesmix). Sofortiges Feedback mit Erklärung.
+- **Fünf Fragetypen:** Auswahlfragen, Wahr/Falsch, Lückentext, Schätzfragen (Zahl mit Toleranz, Komma oder Punkt erlaubt) und Zuordnungsaufgaben (Begriffe links und rechts paaren).
+- **Schwierigkeitsstufen:** Jede Frage ist als leicht, mittel oder schwer eingestuft. Jede 8er-Runde enthält 3 leichte, 3 mittlere und 2 schwere Fragen, jede 10er-Runde 4/3/3 – so sind Runden ausgewogen.
+- **Kopfsprint-Varianten:** Vor der Runde lässt sich die Zeit pro Frage wählen (10, 15 oder 20 Sekunden) und zwischen „10 Fragen“ und „Endlos“ wechseln. Im Endlosmodus geht es weiter, bis eine Antwort falsch ist oder die Zeit abläuft; der Endlos-Bestwert wird gespeichert.
 - **Fehlertraining:** Jede Antwort wird pro Frage gespeichert. „Falsche Fragen wiederholen“ übt bis zu 10 Fragen, deren letzte Antwort falsch war; eine richtige Antwort im Training hakt sie ab.
-- **Fortschritt & Statistik:** Trefferquote pro Thema, Verlauf der letzten Quizrunden als Balkendiagramm, Aktivitätskalender über 12 Wochen und längste Serie.
-- **Dunkles Design:** folgt dem Systemdesign oder lässt sich über den Umschalter im Kopfbereich wechseln; die Wahl bleibt lokal gespeichert.
+- **Fortschritt & Statistik:** Wochenrückblick (letzte 7 Tage im Vergleich zu den 7 Tagen davor), Trefferquote pro Thema und pro Schwierigkeitsstufe, stärkste und wackeligste Fragen, Verlauf der letzten Quizrunden als Balkendiagramm (inkl. Endlos), Aktivitätskalender über 12 Wochen und längste Serie. Ein Filter wählt ein einzelnes Quiz für Verlauf, „Zuletzt gespielt“ und die Fragenübersicht.
+- **Darstellung:** System, Hell, Dunkel, OLED-Schwarz (reines Schwarz für OLED-Displays) und Zeitplan (dunkel ab einer wählbaren Uhrzeit, z. B. 20:00 bis 07:00). Die Wahl bleibt lokal gespeichert.
 - **Version & Update-Hinweis:** Version im Fußbereich und auf der Methodik-Seite; bei einer neuen Version erscheint ein Hinweis mit „Jetzt neu laden“.
 - **Tagesmix:** Fünf Fragen aus fünf Themen, deterministisch pro Kalendertag, mit gemischten Antwortoptionen.
 - **PWA:** Manifest, Service Worker und Icons. Nach dem ersten Laden offline nutzbar; auf Android über Chrome als App installierbar.
@@ -63,6 +66,8 @@ scoring.js              Reine Rechenfunktionen (IQ, Quiz, Tagesmix, Validierung)
 data.js                 Kombiniert die Fragenpools, vergibt Fragen-IDs und Lookup-Tabellen
 quiz-core.js            Fragenpool der sechs ursprünglichen Themen (114 Fragen)
 quiz-extra.js           Fragenpool der vier neuen Themen (62 Fragen)
+quiz-mixed.js           Zusätzliche Fragetypen: Wahr/Falsch, Lückentext, Schätzen, Zuordnung (40 Fragen)
+quiz-difficulty.js      Schwierigkeitsstufen pro Frage (1 = leicht, 2 = mittel, 3 = schwer)
 version.js              App-Version und Stand
 version.json            Version für die Update-Prüfung im Browser
 iq-data.js              IQ-Batterie: Aufgaben, Bereiche, Quellen, Metadaten
